@@ -1,0 +1,21 @@
+[package]
+name = "rbx-headless"
+version = "0.2.0"
+edition = "2024"
+description = "Run Roblox Luau logic tests with simulated clients, DataStore faults and a local MCP server"
+license = "MIT"
+repository = "https://github.com/Intelfy-Co/rbx-headless"
+readme = "README.md"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+lune-roblox = "=0.4.2"
+mlua = { version = "0.12.3", features = ["luau", "serialize"] }
+serde_json = "1"
+tempfile = "3"
+wait-timeout = "0.2"
+
+[profile.release]
+strip = false

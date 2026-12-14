@@ -1,0 +1,169 @@
+-- Wait for tasks started by the test itself. Background loops started by game
+-- modules (such as autosave) run only while the test is alive.
+return function()
+	local now, frame = 0, 1 / 60
+	local task, queue, cancelled = {}, {}, setmetatable({}, { __mode = "k" })
+	local failure
+	local owners = setmetatable({}, { __mode = "k" })
+	local current
+	local function within(owner, fn, ...)
+		local old = current
+		current = owner
+		local results = table.pack(pcall(fn, ...))
+		current = old
+		if not results[1] then
+			error(results[2], 2)
+		end
+		return table.unpack(results, 2, results.n)
+	end
+	local function threadOf(fn)
+		if type(fn) == "thread" then
+			return fn
+		end
+		local co = coroutine.create(fn)
+		owners[co] = current
+		return co
+	end
+
+	local function resume(co, ...)
+		if cancelled[co] or (owners[co] and owners[co].gone) then
+			return
+		end
+		local old = current
+		current = owners[co]
+		local ok, err = coroutine.resume(co, ...)
+		current = old
+		if not ok and not failure then
+			failure = tostring(err) .. "\n" .. debug.traceback(co)
+		end
+	end
+
+	local function schedule(co, at, args)
+		local i = #queue + 1
+		while i > 1 and queue[i - 1].at > at do
+			i -= 1
+		end
+		table.insert(queue, i, { co = co, at = at, args = args })
+		return co
+	end
+
+	function task.spawn(fn, ...)
+		local co = threadOf(fn)
+		resume(co, ...)
+		return co
+	end
+	function task.defer(fn, ...)
+		return schedule(threadOf(fn), now, table.pack(...))
+	end
+	function task.delay(seconds, fn, ...)
+		return schedule(threadOf(fn), now + math.max(frame, seconds), table.pack(...))
+	end
+	function task.cancel(co)
+		cancelled[co] = true
+		coroutine.close(co)
+	end
+	local function sleep(seconds)
+		local start = now
+		schedule(coroutine.running(), now + seconds, table.pack())
+		coroutine.yield()
+		return now - start
+	end
+
+	function task.wait(seconds)
+		return sleep(math.max(frame, seconds or 0))
+	end
+
+	local function signal()
+		local listeners = {}
+		local event = {}
+		function event:Connect(fn)
+			assert(type(fn) == "function", "Connect expects a function")
+			local c = { Connected = true, callback = fn, owner = current }
+			function c:Disconnect()
+				self.Connected = false
+				local index = table.find(listeners, self)
+				if index then
+					table.remove(listeners, index)
+				end
+			end
+			table.insert(listeners, c)
+			return c
+		end
+		function event:Once(fn)
+			local c
+			c = self:Connect(function(...)
+				c:Disconnect()
+				fn(...)
+			end)
+			return c
+		end
+		function event:Wait()
+			local co = coroutine.running()
+			self:Once(function(...)
+				task.defer(co, ...)
+			end)
+			return coroutine.yield()
+		end
+		function event:fire(...)
+			for _, c in table.clone(listeners) do
+				if c.Connected and not (c.owner and c.owner.gone) then
+					within(c.owner, task.spawn, c.callback, ...)
+				end
+			end
+		end
+		function event:active()
+			return #listeners > 0
+		end
+		return event
+	end
+
+	local foreground = {}
+	local testTask = table.clone(task)
+	for _, name in { "spawn", "defer", "delay" } do
+		testTask[name] = function(...)
+			local co = task[name](...)
+			if coroutine.status(co) ~= "dead" then
+				foreground[co] = true
+			end
+			return co
+		end
+	end
+	local function hasWork()
+		for co in foreground do
+			if not cancelled[co] and not (owners[co] and owners[co].gone) and coroutine.status(co) ~= "dead" then
+				return true
+			end
+			foreground[co] = nil
+		end
+		return false
+	end
+	local heartbeat = signal()
+	local ticks = 0
+	local function run(fn)
+		testTask.spawn(fn)
+		while not failure do
+			local nextTask = queue[1]
+			if not hasWork() and (not nextTask or nextTask.at > now) then
+				break
+			end
+			if heartbeat:active() and (not nextTask or nextTask.at >= (ticks + 1) * frame) then
+				ticks += 1
+				now = ticks * frame
+				heartbeat:fire(frame)
+			elseif nextTask then
+				table.remove(queue, 1)
+				now = nextTask.at
+				ticks = math.max(ticks, math.floor(now / frame))
+				resume(nextTask.co, table.unpack(nextTask.args, 1, nextTask.args.n))
+			else
+				error("Test stalled with no runnable tasks", 0)
+			end
+		end
+		if failure then
+			error(failure, 0)
+		end
+	end
+	return task, signal, heartbeat, run, function()
+		return now
+	end, testTask, sleep, within
+end

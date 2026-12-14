@@ -1,0 +1,247 @@
+use anyhow::{Context, Result, ensure};
+use lune_roblox::document::{Document, DocumentKind};
+use lune_roblox::instance::{Instance, instance_to_lua, registry::InstanceRegistry};
+use mlua::{Error, Function, Lua, LuaSerdeExt, Table, Value};
+use serde_json::{Value as Json, json};
+use std::{
+    fs,
+    io::{self, BufRead, Write},
+    path::Path,
+};
+
+pub fn run(args: &super::Args) -> Result<()> {
+    let game = if let Some(path) = &args.project {
+        Document::from_bytes(fs::read(path)?, DocumentKind::Place)?.into_data_model_instance()?
+    } else {
+        Instance::new_orphaned("DataModel")
+    };
+    let lua = Lua::new();
+    lua.set_memory_limit(256 * 1024 * 1024)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if args.check {
+        return check(&lua, game);
+    }
+    let init = initialize(&lua, game, args).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if args.session_worker {
+        let mut stdout = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let line = line?;
+            let answer = match init.call::<String>(line) {
+                Ok(s) if s.len() <= 128 * 1024 => {
+                    json!({"result":serde_json::from_str::<Json>(&s)?})
+                }
+                Ok(_) => json!({"error":"Tool output exceeds 128 KiB"}),
+                Err(e) => json!({"error":e.to_string().chars().take(8192).collect::<String>()}),
+            };
+            writeln!(stdout, "{answer}")?;
+            stdout.flush()?;
+            if answer.get("error").is_some() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    let (name, source) = if let Some(src) = &args.eval {
+        ("<eval>".to_owned(), src.to_owned())
+    } else {
+        ensure!(args.paths.len() == 1, "Expected one worker input");
+        let test = &args.paths[0];
+        (
+            test.display().to_string(),
+            fs::read_to_string(test).with_context(|| format!("Reading {}", test.display()))?,
+        )
+    };
+    init.call::<()>((source, name))
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn check(lua: &Lua, game: Instance) -> Result<()> {
+    let mut count = 0;
+    let mut failed = 0;
+    for obj in game.get_descendants() {
+        if !obj.is_a("LuaSourceContainer") {
+            continue;
+        }
+        count += 1;
+        let name = obj.get_full_name();
+        let source = instance_to_lua(lua, obj).and_then(|v| {
+            use mlua::ObjectLike;
+            v.as_userdata()
+                .ok_or_else(|| Error::runtime("Invalid script instance"))?
+                .get::<String>("Source")
+        });
+        let result = source.and_then(|src| {
+            lua.load(src)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .set_name(format!("@{name}"))
+                .into_function()
+        });
+        if let Err(err) = result {
+            eprintln!("{name}: {err}");
+            failed += 1;
+        }
+    }
+    ensure!(count > 0, "No scripts found in this place");
+    ensure!(
+        failed == 0,
+        "{failed} of {count} scripts failed compilation"
+    );
+    println!("Compiled {count} scripts");
+    Ok(())
+}
+
+fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<Function> {
+    let globals = lua.globals();
+    for item in lune_roblox::module(lua.clone())?.pairs::<String, Value>() {
+        let (name, value) = item?;
+        globals.set(name, value)?;
+    }
+    globals.set("game", instance_to_lua(lua, game)?)?;
+    globals.set("require", Value::Nil)?;
+    globals.set(
+        "warn",
+        lua.create_function(|_, message: String| {
+            eprintln!("{message}");
+            Ok(())
+        })?,
+    )?;
+    let host = lua.create_table()?;
+    host.set("session", args.session_worker)?;
+    if args.session_worker {
+        let epoch = std::env::var("RBX_SESSION_TIME")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok());
+        host.set("epoch", epoch)?;
+        lua.load(
+            r#"
+            local log = {}
+            local size = 0
+            function print(...)
+                if size >= 16384 then return end
+                local a=table.pack(...)
+                for i=1,a.n do a[i]=tostring(a[i]) end
+                local line=string.sub(table.concat(a," ",1,a.n),1,16384-size)
+                size+=#line+1
+                table.insert(log,line)
+            end
+            warn=print
+            function takeLog()
+                local result=table.concat(log,"\n")
+                log={}
+                size=0
+                return result
+            end
+        "#,
+        )
+        .exec()?;
+        host.set("takeLog", globals.get::<Function>("takeLog")?)?;
+        globals.set("takeLog", Value::Nil)?;
+    }
+    host.set("seed", args.seed)?;
+    host.set("players", args.players)?;
+    host.set("duration", args.duration)?;
+    host.set(
+        "faults",
+        lua.to_value(&serde_json::json!({
+            "errorRate":args.datastore_error_rate, "latencyMs":args.datastore_latency,
+            "outage":args.simulate_outage, "budget":args.datastore_budget
+        }))?,
+    )?;
+    host.set(
+        "method",
+        lua.create_function(|lua, (class, key, f): (String, String, Function)| {
+            InstanceRegistry::insert_method(lua, &class, &key, f).map_err(Error::external)
+        })?,
+    )?;
+    host.set(
+        "property",
+        lua.create_function(|lua, (class, key, f): (String, String, Function)| {
+            InstanceRegistry::insert_property_getter(lua, &class, &key, f).map_err(Error::external)
+        })?,
+    )?;
+    host.set(
+        "setter",
+        lua.create_function(|lua, (class, key, f): (String, String, Function)| {
+            InstanceRegistry::insert_property_setter(lua, &class, &key, f).map_err(Error::external)
+        })?,
+    )?;
+    host.set(
+        "compile",
+        lua.create_function(|lua, (src, name, env): (String, String, Table)| {
+            lua.load(src)
+                .set_mode(mlua::chunk::ChunkMode::Text)
+                .set_name(format!("@{name}"))
+                .set_environment(env)
+                .into_function()
+        })?,
+    )?;
+    host.set(
+        "resolve",
+        lua.create_function(|_, (parent, request): (String, String)| {
+            if !request.starts_with("./") && !request.starts_with("../") {
+                return Err(Error::runtime(
+                    "Expected a relative Luau path or ModuleScript",
+                ));
+            }
+            let base = Path::new(&parent)
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(&request);
+            let mut candidates = Vec::new();
+            for ext in ["luau", "lua"] {
+                if base.extension().is_some_and(|e| e == ext) {
+                    candidates.push(base.clone())
+                }
+                candidates.push(base.with_added_extension(ext));
+                candidates.push(base.join(format!("init.{ext}")));
+            }
+            let mut files = candidates.into_iter().filter(|p| p.is_file());
+            let file = files
+                .next()
+                .ok_or_else(|| Error::runtime(format!("Cannot resolve {request} from {parent}")))?;
+            if files.next().is_some() {
+                return Err(Error::runtime(format!("Ambiguous module {request}")));
+            }
+            let file = file.canonicalize()?;
+            Ok((
+                file.to_string_lossy().into_owned(),
+                fs::read_to_string(file)?,
+            ))
+        })?,
+    )?;
+    host.set(
+        "encode",
+        lua.create_function(|lua, v: Value| {
+            Ok(lua.from_value::<serde_json::Value>(v)?.to_string())
+        })?,
+    )?;
+    host.set(
+        "decode",
+        lua.create_function(|lua, s: String| {
+            lua.to_value(&serde_json::from_str::<serde_json::Value>(&s).map_err(Error::external)?)
+        })?,
+    )?;
+    if args.session_worker {
+        host.set("resolve", Value::Nil)?;
+    }
+    lua.sandbox(true)?;
+    let scheduler: Function = lua
+        .load(include_str!("scheduler.luau"))
+        .set_name("@scheduler")
+        .eval()?;
+    let stores: Function = lua
+        .load(include_str!("datastore.luau"))
+        .set_name("@datastore")
+        .eval()?;
+    let clients: Function = lua
+        .load(include_str!("clients.luau"))
+        .set_name("@clients")
+        .eval()?;
+    let agent: Function = lua
+        .load(include_str!("agent.luau"))
+        .set_name("@agent")
+        .eval()?;
+    lua.load(include_str!("server.luau"))
+        .set_name("@server")
+        .call((host, scheduler, stores, clients, agent))
+}

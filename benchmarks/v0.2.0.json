@@ -1,0 +1,149 @@
+{
+  "date": "2026-12-13",
+  "hardware": "Apple M4 Pro, 48 GiB",
+  "macos": "26.6.2",
+  "studio": "0.750.0.7502041",
+  "rojo": "7.7.1",
+  "sha256": {
+    "yard.rbxl": "f3211e069f2a622c082ae29668a1e855d9a53a67ae2de5f7ccbf4b7e5cc9e838",
+    "suite.luau": "d1aa6f9f1bea01e094ae90858096cb4bf9fb2c9fa8b1feb4a513f8fd0c3a5f97"
+  },
+  "assertions_per_suite": 42,
+  "rbx_headless": "0.2.0",
+  "fresh_process": [
+    {
+      "engine": "headless",
+      "trial": 1,
+      "checks": 42,
+      "result_ms": 33.676,
+      "exit_ms": 33.973
+    },
+    {
+      "engine": "studio",
+      "trial": 1,
+      "checks": 42,
+      "result_ms": 2737.241,
+      "exit_ms": 4414.883
+    },
+    {
+      "engine": "studio",
+      "trial": 2,
+      "checks": 42,
+      "result_ms": 3265.161,
+      "exit_ms": 6506.145
+    },
+    {
+      "engine": "headless",
+      "trial": 2,
+      "checks": 42,
+      "result_ms": 38.841,
+      "exit_ms": 39.217
+    },
+    {
+      "engine": "headless",
+      "trial": 3,
+      "checks": 42,
+      "result_ms": 31.933,
+      "exit_ms": 32.268
+    },
+    {
+      "engine": "studio",
+      "trial": 3,
+      "checks": 42,
+      "result_ms": 2397.383,
+      "exit_ms": 4454.534
+    },
+    {
+      "engine": "studio",
+      "trial": 4,
+      "checks": 42,
+      "result_ms": 2796.105,
+      "exit_ms": 4374.372
+    },
+    {
+      "engine": "headless",
+      "trial": 4,
+      "checks": 42,
+      "result_ms": 38.473,
+      "exit_ms": 38.856
+    },
+    {
+      "engine": "headless",
+      "trial": 5,
+      "checks": 42,
+      "result_ms": 32.25,
+      "exit_ms": 32.583
+    },
+    {
+      "engine": "studio",
+      "trial": 5,
+      "checks": 42,
+      "result_ms": 2880.823,
+      "exit_ms": 4403.847
+    }
+  ],
+  "warm_50_pass_batches": {
+    "studio_internal_ms_per_pass": [
+      9.8376,
+      8.7278,
+      8.715
+    ],
+    "headless_mcp_wall_ms_per_pass": [
+      16.8443,
+      17.5108,
+      17.0759
+    ]
+  },
+  "sampled_memory": [
+    {
+      "engine": "headless",
+      "peak_sampled_rss_mib": 33.23,
+      "samples": 51,
+      "worker_peak_mib": 30.02
+    },
+    {
+      "engine": "studio",
+      "peak_sampled_rss_mib": 2931.81,
+      "samples": 1047,
+      "worker_peak_mib": 0.0
+    }
+  ],
+  "parallel": [
+    {
+      "engine": "headless",
+      "parallel": 8,
+      "repeats": 64,
+      "wall_ms": 274.644
+    },
+    {
+      "engine": "headless",
+      "parallel": 1,
+      "repeats": 64,
+      "wall_ms": 1768.71
+    },
+    {
+      "engine": "headless",
+      "parallel": 1,
+      "repeats": 64,
+      "wall_ms": 1760.769
+    },
+    {
+      "engine": "headless",
+      "parallel": 8,
+      "repeats": 64,
+      "wall_ms": 274.147
+    },
+    {
+      "engine": "headless",
+      "parallel": 8,
+      "repeats": 64,
+      "wall_ms": 260.094
+    },
+    {
+      "engine": "headless",
+      "parallel": 1,
+      "repeats": 64,
+      "wall_ms": 1764.069
+    }
+  ]
+}

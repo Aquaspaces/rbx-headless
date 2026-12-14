@@ -1,0 +1,10 @@
+/target/
+.DS_Store
+.env
+.env.*
+*.rbxl
+*.rbxlx
+*.rbxm
+*.rbxmx
+*.rbxl.lock
+*.rbxlx.lock

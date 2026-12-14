@@ -1,0 +1,155 @@
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+
+struct Agent {
+    proc: Child,
+    out: BufReader<ChildStdout>,
+    id: u32,
+}
+impl Agent {
+    fn start() -> Self {
+        let mut proc = Command::new(env!("CARGO_BIN_EXE_rbx-headless"))
+            .args(["mcp", "--empty", "--timeout", "2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = BufReader::new(proc.stdout.take().unwrap());
+        let mut agent = Self { proc, out, id: 0 };
+        let r=agent.request("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
+        assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
+        writeln!(
+            agent.proc.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .unwrap();
+        agent
+    }
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.id += 1;
+        writeln!(
+            self.proc.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"jsonrpc":"2.0","method":method,"params":params,"id":self.id})
+        )
+        .unwrap();
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        let r: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(r["id"], self.id);
+        r
+    }
+    fn call(&mut self, name: &str, args: Value) -> Value {
+        let r = self.request("tools/call", json!({"name":name,"arguments":args}));
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        r["result"]["structuredContent"].clone()
+    }
+}
+impl Drop for Agent {
+    fn drop(&mut self) {
+        drop(self.proc.stdin.take());
+        let _ = self.proc.wait();
+    }
+}
+#[test]
+fn tools_session_isolation_remote_actions_and_restore() {
+    let mut a = Agent::start();
+    assert_eq!(
+        a.request("tools/list", json!({}))["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        13
+    );
+    let bad = a.request(
+        "tools/call",
+        json!({"name":"start_server","arguments":{"players":-1}}),
+    );
+    assert_eq!(bad["error"]["code"], -32602);
+    let s = a.call("start_server", json!({"players":0,"seed":11}))["session"].clone();
+    let other = a.call("start_server", json!({}))["session"].clone();
+    assert_ne!(s, other);
+    a.call(
+        "spawn_player",
+        json!({"session":s,"userId":42,"name":"River"}),
+    );
+    let setup = a.call(
+        "execute_luau",
+        json!({"session":s,"code":r#"
+        local remote=Instance.new("RemoteFunction")
+        remote.Name="Buy"
+        remote.Parent=game:GetService("ReplicatedStorage")
+        workspace:SetAttribute("sold",0)
+        remote.OnServerInvoke=function(p,n)
+            assert(p.UserId==42)
+            workspace:SetAttribute("sold",n)
+            return n*10
+        end
+        task.delay(1,function() _G.ready=true end)
+        print("ready")
+    "#}),
+    );
+    assert_eq!(setup["log"], "ready");
+    a.call("snapshot_state", json!({"session":s,"name":"before"}));
+    let buy = a.call(
+        "simulate_action",
+        json!({"session":s,"userId":42,"path":"ReplicatedStorage.Buy","args":[3]}),
+    );
+    assert_eq!(buy["value"], 30);
+    a.call("advance_time", json!({"session":s,"seconds":2}));
+    let r = a.call(
+        "execute_luau",
+        json!({"session":s,"code":"return _G.ready"}),
+    );
+    assert_eq!(r["value"], true);
+    let r = a.call(
+        "inspect_instance",
+        json!({"session":s,"userId":42,"path":"Workspace","properties":["Name"]}),
+    );
+    assert_eq!(r["value"]["attributes"]["sold"], 3);
+    let r=a.call("execute_luau",json!({"session":other,"code":"return workspace:GetAttribute('sold') == nil and not _G.ready"}));
+    assert_eq!(r["value"], true);
+    a.call("restore_state", json!({"session":s,"name":"before"}));
+    let r=a.call("execute_luau",json!({"session":s,"userId":42,"code":"return game.Players.LocalPlayer.Name .. workspace:GetAttribute('sold')"}));
+    assert_eq!(r["value"], "River0");
+    assert_eq!(r["time"], 0);
+    a.call(
+        "configure_datastore",
+        json!({"session":s,"latencyMs":250,"errorRate":1}),
+    );
+    let r=a.call("execute_luau",json!({"session":s,"code":"local db=game:GetService('DataStoreService'):GetDataStore('foo'); return pcall(db.GetAsync,db,'x')"}));
+    assert_eq!(r["value"], false);
+    assert_eq!(r["datastore"]["injected"], 1);
+    assert_eq!(r["time"], 0.25);
+    a.call("disconnect_player", json!({"session":s,"userId":42}));
+    a.call("stop_server", json!({"session":s}));
+    assert_eq!(
+        a.call("list_servers", json!({}))["sessions"],
+        json!([other])
+    );
+}
+
+#[test]
+fn rollback_after_error_and_timeout() {
+    let mut a = Agent::start();
+    let s = a.call("start_server", json!({}))["session"].clone();
+    a.call("execute_luau", json!({"session":s,"code":"_G.x=32"}));
+    for code in ["_G.x=1; error('boom')", "while true do end"] {
+        let r = a.request(
+            "tools/call",
+            json!({"name":"execute_luau","arguments":{"session":s,"code":code}}),
+        );
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(
+            a.call("execute_luau", json!({"session":s,"code":"return _G.x"}))["value"],
+            32
+        );
+    }
+    let errors = a.call("get_errors", json!({"session":s}));
+    assert!(errors["errors"][0].as_str().unwrap().contains("boom"));
+    assert!(errors["errors"][1].as_str().unwrap().contains("timed out"));
+}

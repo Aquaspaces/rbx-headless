@@ -1,0 +1,59 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          rustup default stable
+      - name: Install verified Rojo 7.7.1
+        shell: python
+        run: |
+          import hashlib, os, pathlib, shutil, urllib.request, zipfile
+          platform = (os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"])
+          builds = {
+              ("Linux", "X64"): ("linux-x86_64", "00feb4fa0829a1dd72b49df2639da519a352bfe13cadcd83969e2ba2bb5693c4"),
+              ("macOS", "ARM64"): ("macos-aarch64", "a702659940f6ca061a62df34aa0002ff024aa264efb859007ba890e9524753a4"),
+              ("macOS", "X64"): ("macos-x86_64", "e69796edea5a0f28d5092e78b901024762b495238fce93c7015289926a9762a2"),
+              ("Windows", "X64"): ("windows-x86_64", "d4dfa3493a1613a43fc87312d6dac660d7c8bf38e6a99aa5dcd0d26154ba0b82"),
+          }
+          target, sha = builds[platform]
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "rojo"
+          root.mkdir()
+          archive = root / "rojo.zip"
+          url = f"https://github.com/rojo-rbx/rojo/releases/download/v7.7.1/rojo-7.7.1-{target}.zip"
+          urllib.request.urlretrieve(url, archive)
+          if hashlib.sha256(archive.read_bytes()).hexdigest() != sha:
+              raise RuntimeError("Rojo checksum mismatch")
+          exe = root / ("rojo.exe" if os.name == "nt" else "rojo")
+          with zipfile.ZipFile(archive) as bundle:
+              item = next(x for x in bundle.namelist() if pathlib.PurePosixPath(x).name == exe.name)
+              with bundle.open(item) as src, exe.open("wb") as dest:
+                  shutil.copyfileobj(src, dest)
+          exe.chmod(0o755)
+          with open(os.environ["GITHUB_PATH"], "a") as path:
+              print(root, file=path)
+      - name: Verify formatting and run integration tests
+        shell: bash
+        run: |
+          rojo --version
+          cargo fmt --check
+          cargo test --locked --release

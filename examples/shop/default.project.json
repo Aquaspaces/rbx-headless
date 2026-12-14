@@ -1,0 +1,15 @@
+{
+  "name": "CornerShop",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "Catalog": { "$path": "src/Catalog.luau" },
+      "Buy": { "$className": "RemoteFunction" }
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Shop": { "$path": "src/Shop.server.luau" }
+    }
+  }
+}
