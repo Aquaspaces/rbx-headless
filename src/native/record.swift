@@ -69,7 +69,8 @@ final class Delegate: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
     }
 }
 let delegate = Delegate()
-delegate.duration = Double(seconds)
+// Allow for encoder startup. FFmpeg trims the result to the requested duration.
+delegate.duration = Double(seconds) + 0.75
 Task { @MainActor in
     do {
         let deadline = Date().addingTimeInterval(timeout)
@@ -106,7 +107,7 @@ Task { @MainActor in
             } catch {last = error.localizedDescription}
         }
         guard let (filter,cfg,rect) = calibrated else {
-            fail("Could not isolate Play viewport: \(last). Check Studio sign-in or increase --timeout.")
+            fail("Could not isolate Play viewport: \(last). Keep the desktop unlocked, check Studio sign-in or increase --timeout.")
         }
         try await Task.sleep(nanoseconds:UInt64(delay)*1_000_000_000)
         print("crop=\(Int(rect.width)):\(Int(rect.height)):\(Int(rect.minX)):\(Int(rect.minY))")

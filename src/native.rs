@@ -158,7 +158,8 @@ mod platform {
                 .arg(&place)
                 .arg("--runScriptFile")
                 .arg(script)
-                .arg("--quitAfterExecution")
+                // Studio can finish RunScript while Play is still starting.
+                // The Studio guard owns shutdown once recording ends.
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -196,7 +197,10 @@ mod platform {
                     .args([
                         "-an",
                         "-vf",
-                        crop,
+                        &format!(
+                            "{crop},fps={},tpad=stop_mode=clone:stop_duration=1",
+                            args.fps
+                        ),
                         "-t",
                         &opts.seconds.to_string(),
                         "-pix_fmt",
