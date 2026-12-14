@@ -1,6 +1,6 @@
 [package]
 name = "rbx-headless"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "Run Roblox Luau logic tests with simulated clients, DataStore faults and a local MCP server"
 license = "MIT"
@@ -9,6 +9,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+glam = "0.34"
+serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 lune-roblox = "=0.4.2"
@@ -19,3 +21,10 @@ wait-timeout = "0.2"
 
 [profile.release]
 strip = false
+
+[target.'cfg(windows)'.dependencies]
+rbx-window-capture = { path = "native/windows" }
+
+[workspace]
+members = ["native/windows"]
+resolver = "3"

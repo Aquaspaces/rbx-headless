@@ -1,9 +1,13 @@
 local host, scheduler, setupStores, setupClients, agent = ...
 local method, property = host.method, host.property
-local task, signal, heartbeat, run, clock, testTask, sleep, within = scheduler()
+local task, signal, heartbeat, run, clock, testTask, sleep, within, setSampler = scheduler()
 local workspace = game:GetService("Workspace")
 local players = game:GetService("Players")
 local headless = { seed = host.seed, messages = {} }
+host.clock, host.setSampler = clock, setSampler
+host.view = function()
+	return headless.camera, #players:GetPlayers(), #headless.messages, headless.datastore.stats()
+end
 game.GameId = 0
 game.PlaceId = 0
 game.JobId = "headless-" .. host.seed

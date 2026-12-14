@@ -84,6 +84,12 @@ fn tools() -> Vec<Value> {
         &["seconds"],
     );
     add(
+        "set_capture",
+        "Set this session's 3D capture to replay, render or off. Requires mcp --capture-dir. Changing mode saves the previous file. Off by default.",
+        json!({"mode":{"type":"string","enum":["off","replay","render"],"maxLength":6}}),
+        &["mode"],
+    );
+    add(
         "get_errors",
         "Show up to 32 recent failed actions for this session.",
         json!({}),
@@ -116,7 +122,11 @@ fn validate(schema: &Value, input: &Value) -> Result<()> {
         let spec = &schema["properties"][k];
         let ok = match spec["type"].as_str() {
             Some("string") => v.as_str().is_some_and(|s| {
-                !s.is_empty() && s.len() <= spec["maxLength"].as_u64().unwrap() as usize
+                !s.is_empty()
+                    && s.len() <= spec["maxLength"].as_u64().unwrap() as usize
+                    && spec["enum"]
+                        .as_array()
+                        .is_none_or(|values| values.contains(v))
             }),
             Some("array") => v
                 .as_array()
@@ -161,8 +171,14 @@ impl Server {
         let id = input.as_object_mut().unwrap().remove("session").unwrap();
         let id = id.as_str().unwrap();
         if name == "stop_server" {
-            self.sessions.remove(id).context("Unknown session")?;
-            return Ok(json!({"stopped":id}));
+            let session = self.sessions.get_mut(id).context("Unknown session")?;
+            let mut result = json!({"stopped":id});
+            if session.recording() {
+                result["saved"] =
+                    session.call("set_capture", json!({"mode":"off"}))?["saved"].take();
+            }
+            self.sessions.remove(id);
+            return Ok(result);
         }
         self.sessions
             .get_mut(id)
@@ -176,17 +192,20 @@ impl Server {
         if request["jsonrpc"] != "2.0" || !request["method"].is_string() {
             return Some(error(-32600, "Invalid request"));
         }
-        if request.get("id").is_none() {
-            return None;
-        }
+        request.get("id")?;
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
             "initialize" => {
                 self.initialized = true;
-                let version = match params["protocolVersion"].as_str() {
-                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
-                    _ => "2025-11-25",
-                };
+                let version = params["protocolVersion"]
+                    .as_str()
+                    .filter(|v| {
+                        matches!(
+                            *v,
+                            "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                        )
+                    })
+                    .unwrap_or("2025-11-25");
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
                     "serverInfo":{"name":"rbx-headless","version":env!("CARGO_PKG_VERSION")}})
             }

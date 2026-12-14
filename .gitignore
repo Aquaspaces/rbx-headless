@@ -8,3 +8,6 @@
 *.rbxmx
 *.rbxl.lock
 *.rbxlx.lock
+.rbx-headless/
+__pycache__/
+*.pyc

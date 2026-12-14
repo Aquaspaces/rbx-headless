@@ -1,0 +1,1 @@
+{"name":"RecordingTest","tree":{"$className":"DataModel","Workspace":{"$className":"Workspace","Ground":{"$className":"Part","$properties":{"Anchored":true,"Size":[120,1,120]}}},"StarterPlayer":{"$className":"StarterPlayer","StarterPlayerScripts":{"$className":"StarterPlayerScripts","Demo":{"$path":"demo.client.luau"}}}}}

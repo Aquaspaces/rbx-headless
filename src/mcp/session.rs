@@ -1,3 +1,4 @@
+use crate::capture::{Job, Mode};
 use crate::{Args, prepare, supervisor};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -31,6 +32,8 @@ impl Worker {
     fn launch(session: &Session) -> Result<Self> {
         let mut cmd = Command::new(env::current_exe()?);
         cmd.arg("--session-worker")
+            .arg("--fps")
+            .arg(session.fps.to_string())
             .arg("--players")
             .arg(session.players.to_string())
             .arg("--seed")
@@ -87,6 +90,9 @@ impl Worker {
 type Journal = Vec<Arc<(Value, Value)>>;
 pub struct Session {
     worker: Option<Worker>,
+    fps: u32,
+    destination: Option<PathBuf>,
+    capture: Option<(Mode, Job)>,
     _temp: tempfile::TempDir,
     place: Option<PathBuf>,
     players: u64,
@@ -111,6 +117,9 @@ impl Session {
         }
         Ok(Self {
             worker: None,
+            fps: args.fps,
+            destination: args.capture_dir.clone(),
+            capture: None,
             _temp: temp,
             place,
             players: input["players"].as_u64().unwrap_or(1),
@@ -146,6 +155,50 @@ impl Session {
         }
         result
     }
+    pub fn recording(&self) -> bool {
+        self.capture.is_some()
+    }
+    // Capture is observational. Never include it in the command journal, even
+    // when recovering a failed command or replaying a named snapshot.
+    fn switch(&mut self, mode: Mode, deadline: Instant) -> Result<Value> {
+        let mut result = json!({"mode":mode});
+        if self.capture.as_ref().map_or(Mode::Off, |v| v.0) == mode {
+            return Ok(result);
+        }
+        if let Some((old, job)) = self.capture.take() {
+            let mut worker = self.worker.take().context("Capture worker lost")?;
+            let summary = worker.send(&json!({"tool":"set_capture","mode":"off"}), deadline)?;
+            self.worker = Some(worker);
+            result["saved"] = json!({"path":job.publish()?,"mode":old,"frames":summary["frames"]});
+        }
+        if mode != Mode::Off {
+            let mut start = || -> Result<()> {
+                let dir = self
+                    .destination
+                    .as_deref()
+                    .context("Start MCP with --capture-dir DIR to enable recording")?;
+                let job = Job::new(mode, dir)?;
+                let mut worker = match self.worker.take() {
+                    Some(w) => w,
+                    None => self.replay(&self.journal, deadline)?,
+                };
+                worker.send(
+                    &json!({"tool":"set_capture","mode":mode,"dir":job.path()}),
+                    deadline,
+                )?;
+                self.worker = Some(worker);
+                self.capture = Some((mode, job));
+                Ok(())
+            };
+            if let Err(e) = start() {
+                if let Some(p) = result["saved"]["path"].as_str() {
+                    bail!("Saved {p}. Capture now off. {e:#}")
+                }
+                return Err(e);
+            }
+        }
+        Ok(result)
+    }
     fn apply(&mut self, tool: &str, args: Value) -> Result<Value> {
         if tool == "get_errors" {
             return Ok(json!({"errors":self.errors}));
@@ -162,7 +215,14 @@ impl Session {
         }
         let _slot = supervisor::acquire()?;
         let deadline = Instant::now() + self.timeout;
+        if tool == "set_capture" {
+            return self.switch(serde_json::from_value(args["mode"].clone())?, deadline);
+        }
         if tool == "restore_state" {
+            ensure!(
+                !self.recording(),
+                "Set capture to off before restoring a snapshot"
+            );
             let journal = self
                 .snapshots
                 .get(args["name"].as_str().unwrap())
@@ -181,7 +241,19 @@ impl Session {
             None => self.replay(&self.journal, deadline)?,
         };
         let request = json!({"tool":tool,"args":args});
-        let result = worker.send(&request, deadline)?;
+        let result = match worker.send(&request, deadline) {
+            Ok(v) => v,
+            Err(e) => {
+                drop(worker);
+                if let Some((_, job)) = self.capture.take() {
+                    match job.publish() {
+                        Ok(p) => bail!("{e:#}\nCapture stopped and saved to {}", p.display()),
+                        Err(_) => bail!("{e:#}\nCapture stopped without a complete artifact"),
+                    }
+                }
+                return Err(e);
+            }
+        };
         self.worker = Some(worker);
         self.journal.push(Arc::new((request, result.clone())));
         Ok(result)

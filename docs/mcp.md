@@ -63,6 +63,7 @@ Expect the first remote call to return 24. The attempted save returns false and 
 | `simulate_action` | `userId`, replicated remote `path` and optional `args` array. Fires an event or invokes a function. |
 | `advance_time` | `seconds` of virtual time. Background tasks stay paused between commands. |
 | `configure_datastore` | Optional `errorRate`, `latencyMs`, `outage`, `budget`. See [fault testing](guide.md#datastore-fault-testing). |
+| `set_capture` | `mode` is `off`, `replay` or `render`. [Record a session](#record-a-session). |
 | `get_errors` | Up to 32 recent failed simulation actions. |
 | `snapshot_state` | A new snapshot `name`. |
 | `restore_state` | Existing snapshot `name`. Replays that branch. |
@@ -76,3 +77,19 @@ Scripts and LocalScripts start explicitly. Server changes sync to active clients
 Snapshots are in-memory replay points. The server rebuilds state from the successful commands and checks their reported outputs against the journal. A divergent replay fails and leaves a healthy current session intact. After a failed or timed-out command the next simulation action rebuilds the last committed state. Avoid nondeterministic logs, external time or unsorted table traversal when replay matters. Replay checks outputs and cannot prove equality of unobserved internal state.
 
 Each session allows 16 named snapshots and 1,024 committed simulation steps per branch. Commands accept up to 64 KiB of Luau. Logs are capped at 16 KiB per action and worker replies at 128 KiB. Keep results small. Start a fresh session before a long replay exceeds the timeout.
+
+## Record a session
+
+Start with `rbx-headless mcp --empty --capture-dir ./clips --fps 30` or supply a project. The output directory enables the tool. Every session still starts with recording off. Without a configured directory, requests to start recording fail.
+
+| Tool | Example arguments |
+| --- | --- |
+| `set_capture` | `{"session":"server-1","mode":"replay"}` |
+| `execute_luau` | `{"session":"server-1","code":"_G.p = Instance.new('Part') _G.p.Parent = workspace task.wait(1)"}` |
+| `set_capture` | `{"session":"server-1","mode":"render"}` |
+| `execute_luau` | `{"session":"server-1","code":"for i=1,60 do _G.p.CFrame=CFrame.Angles(0,i/20,0) task.wait(1/30) end"}` |
+| `set_capture` | `{"session":"server-1","mode":"off"}` |
+
+Switching modes or calling `stop_server` finalizes the active recording. Read `saved.path`, `saved.mode` and `saved.frames` from that response. Repeating the current mode leaves the recording intact. Always finish before disconnecting. Abrupt disconnects discard active files.
+
+Capture controls stay out of the command journal. Turn recording off before restoring a snapshot. A failed simulation command stops recording and reports the path if the worker finished the file. A timeout can discard an unfinished recording. See [test replays and video](capture.md) for prerequisites and limits.

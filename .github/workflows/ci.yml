@@ -55,5 +55,6 @@ jobs:
         shell: bash
         run: |
           rojo --version
-          cargo fmt --check
-          cargo test --locked --release
+          cargo fmt --all --check
+          cargo test --locked --workspace --release
+          python3 -m unittest discover -s tests -p "test_*.py"

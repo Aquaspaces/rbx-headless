@@ -1,0 +1,4 @@
+interface:
+  display_name: "Roblox Headless Tests"
+  short_description: "Run Luau tests, save replays and record real Studio gameplay"
+  default_prompt: "Use $rbx-headless to run my Luau tests without opening Studio."

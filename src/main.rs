@@ -1,4 +1,6 @@
+mod capture;
 mod mcp;
+mod native;
 mod runtime;
 mod supervisor;
 
@@ -60,6 +62,15 @@ struct Args {
     /// Maximum requests per rolling virtual minute (0 is unlimited)
     #[arg(long, default_value_t = 0)]
     datastore_budget: u32,
+    /// Save a scene replay or encode an offscreen MP4 during each test
+    #[arg(long, value_enum, default_value = "off", conflicts_with = "check")]
+    capture: capture::Mode,
+    /// Destination for unique per-test folders (default .rbx-headless). Enables MCP recording when supplied.
+    #[arg(long, global = true)]
+    capture_dir: Option<PathBuf>,
+    /// Frames per virtual second, or target FPS for native Studio capture
+    #[arg(long,global=true,default_value_t=30,value_parser=clap::value_parser!(u32).range(1..=60))]
+    fps: u32,
     #[arg(long, hide = true)]
     session_worker: bool,
     /// Emit a single JSON report on stdout
@@ -73,6 +84,17 @@ struct Args {
 enum Mode {
     /// Serve local agent tools over MCP stdio
     Mcp,
+    /// Record real Studio Play mode on macOS or Windows (explicit opt-in)
+    Native(native::Options),
+    /// Render a recorded replay to a new MP4 without running Luau
+    Replay {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Rotate the camera around the scene (degrees)
+        #[arg(long, allow_hyphen_values = true)]
+        yaw: Option<f32>,
+    },
 }
 
 fn probability(value: &str) -> Result<f64, String> {
@@ -168,6 +190,10 @@ fn run(args: &Args) -> Result<bool> {
     );
     let exe = env::current_exe()?;
     let total = files.len() * args.repeat as usize;
+    let dir = args
+        .capture_dir
+        .as_deref()
+        .unwrap_or(Path::new(".rbx-headless"));
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut results = Vec::new();
@@ -180,6 +206,26 @@ fn run(args: &Args) -> Result<bool> {
             let seed = args.seed.wrapping_add((i / files.len()) as u32);
             let name = file.display().to_string();
             let mut command = Command::new(&exe);
+            let recording = if args.capture != capture::Mode::Off {
+                match capture::Job::new(args.capture, dir) {
+                    Ok(job) => {
+                        command
+                            .arg("--capture")
+                            .arg(args.capture.label())
+                            .arg("--capture-dir")
+                            .arg(job.path())
+                            .arg("--fps")
+                            .arg(args.fps.to_string());
+                        Some(job)
+                    }
+                    Err(error) => {
+                        results.push((i,json!({"test":name,"seed":seed,"passed":false,"ms":0,"log":format!("{error:#}")})));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             command
                 .arg("--worker")
                 .arg("--players")
@@ -211,10 +257,18 @@ fn run(args: &Args) -> Result<bool> {
             let ok = output.is_ok();
             let log = output.unwrap_or_else(|err| format!("{err:#}"));
             let ms = begun.elapsed().as_millis();
-            results.push((
-                i,
-                json!({"test":name,"seed":seed,"passed":ok,"ms":ms,"log":log}),
-            ));
+            let mut row = json!({"test":name,"seed":seed,"passed":ok,"ms":ms,"log":log});
+            if let Some(job) = recording {
+                match job.publish() {
+                    Ok(file) => row["capture"] = json!({"mode":args.capture,"path":file}),
+                    Err(e) if ok => {
+                        row["passed"] = json!(false);
+                        row["log"] = json!(format!("{log}\n{e:#}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            results.push((i, row));
         }
         results
     };
@@ -245,6 +299,9 @@ fn run(args: &Args) -> Result<bool> {
                 r["seed"],
                 r["ms"]
             );
+            if let Some(path) = r["capture"]["path"].as_str() {
+                println!("Saved {path}");
+            }
             let log = r["log"].as_str().unwrap().trim_end();
             if !log.is_empty() {
                 println!("{log}")
@@ -257,7 +314,15 @@ fn run(args: &Args) -> Result<bool> {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let result = if args.command.is_some() {
+    let result = if args.command.is_some() && args.capture != capture::Mode::Off {
+        Err(anyhow::anyhow!(
+            "Use --capture with a test. For MCP use set_capture."
+        ))
+    } else if let Some(Mode::Replay { input, output, yaw }) = &args.command {
+        capture::replay(input, output, *yaw).map(|_| true)
+    } else if let Some(Mode::Native(opts)) = &args.command {
+        native::run(&args, opts).map(|_| true)
+    } else if args.command.is_some() {
         mcp::serve(&args).map(|_| true)
     } else if args.worker || args.session_worker {
         runtime::run(&args).map(|_| true)

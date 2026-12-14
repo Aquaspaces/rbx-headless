@@ -11,8 +11,12 @@ struct Agent {
 }
 impl Agent {
     fn start() -> Self {
+        Self::with_options(&[])
+    }
+    fn with_options(extra: &[&str]) -> Self {
         let mut proc = Command::new(env!("CARGO_BIN_EXE_rbx-headless"))
             .args(["mcp", "--empty", "--timeout", "2"])
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -63,7 +67,7 @@ fn tools_session_isolation_remote_actions_and_restore() {
             .as_array()
             .unwrap()
             .len(),
-        13
+        14
     );
     let bad = a.request(
         "tools/call",
@@ -152,4 +156,61 @@ fn rollback_after_error_and_timeout() {
     let errors = a.call("get_errors", json!({"session":s}));
     assert!(errors["errors"][0].as_str().unwrap().contains("boom"));
     assert!(errors["errors"][1].as_str().unwrap().contains("timed out"));
+}
+
+#[test]
+fn session_capture_is_opt_in_and_never_part_of_snapshot_history() {
+    let mut locked = Agent::start();
+    let id = locked.call("start_server", json!({}))["session"].clone();
+    let err = locked.request(
+        "tools/call",
+        json!({"name":"set_capture","arguments":{"session":id,"mode":"replay"}}),
+    );
+    assert_eq!(err["result"]["isError"], true);
+    let dir = tempfile::tempdir().unwrap();
+    let mut a =
+        Agent::with_options(&["--capture-dir", dir.path().to_str().unwrap(), "--fps", "10"]);
+    let s = a.call("start_server", json!({}))["session"].clone();
+    let other = a.call("start_server", json!({}))["session"].clone();
+    a.call("advance_time", json!({"session":s,"seconds":5}));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    a.call("set_capture", json!({"session":s,"mode":"replay"}));
+    a.call("advance_time", json!({"session":other,"seconds":4}));
+    a.call("advance_time", json!({"session":s,"seconds":0.5}));
+    a.call("snapshot_state", json!({"session":s,"name":"here"}));
+    let r = a.call("set_capture", json!({"session":s,"mode":"off"}));
+    assert_eq!(r["saved"]["frames"], 6);
+    assert!(std::path::Path::new(r["saved"]["path"].as_str().unwrap()).is_file());
+    a.call("restore_state", json!({"session":s,"name":"here"}));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    a.call("set_capture", json!({"session":s,"mode":"replay"}));
+    let r = a.call("stop_server", json!({"session":s}));
+    assert_eq!(r["saved"]["frames"], 1);
+}
+
+#[test]
+fn session_switches_between_replay_and_video() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let mut a = Agent::with_options(&["--capture-dir", d.path().to_str().unwrap()]);
+    let s = a.call("start_server", json!({}))["session"].clone();
+    a.call("set_capture", json!({"session":s,"mode":"replay"}));
+    a.call(
+        "execute_luau",
+        json!({"session":s,"code":"Instance.new('Part').Parent=workspace"}),
+    );
+    let r = a.call("set_capture", json!({"session":s,"mode":"render"}));
+    assert_eq!(r["saved"]["mode"], "replay");
+    a.call("advance_time", json!({"session":s,"seconds":0.1}));
+    let r = a.call("set_capture", json!({"session":s,"mode":"off"}));
+    assert_eq!(r["saved"]["frames"], 4);
+    assert_eq!(r["saved"]["mode"], "render");
+    assert!(
+        std::fs::metadata(r["saved"]["path"].as_str().unwrap())
+            .unwrap()
+            .len()
+            > 100
+    );
 }

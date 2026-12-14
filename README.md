@@ -1,6 +1,6 @@
 ![rbx-headless by Intelfy](docs/banner.svg)
 
-**[v0.2.0](CHANGELOG.md)** · [CI runs](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml) · [MIT](LICENSE)
+**[v0.4.0](CHANGELOG.md)** · [CI runs](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml) · [MIT](LICENSE)
 
 **Run Roblox Luau tests from your terminal without opening Studio.** Test a purchase from 100 simulated clients, force a save to fail, or let a coding agent inspect a running session. Each test gets a fresh process, Luau VM, and in-memory DataStore.
 
@@ -68,13 +68,39 @@ rbx-headless --jobs 8 --repeat 16 --seed 42 --json
 
 The CLI builds `default.project.json` once per invocation if present. Pass `-p path/to/game.rbxl` or `-p path/to/game.rbxlx` to reuse a local place, or `--empty` to skip the build. A failing test exits with code 1. [See discovery rules, timeouts, and JSON reports](docs/guide.md).
 
+## Record actual gameplay
+
+On macOS and Windows, opt in to a separate Studio Play session. This records only the game viewport using ScreenCaptureKit or Windows Graphics Capture. Studio can appear on screen. The default test command stays headless.
+
+```sh
+rbx-headless native -p examples/native/default.project.json --seconds 5 --timeout 60 -o demo.mp4
+```
+
+See [native recording setup](docs/native.md) for permissions and prerequisites.
+
+## Record a replay or video
+
+Capture starts **off**. Record the scene for later or render a windowless MP4 while the test runs. The renderer draws simplified 3D server geometry. Video requires FFmpeg with libx264.
+
+```sh
+rbx-headless --empty --capture replay examples/conveyor.test.luau
+rbx-headless --empty --capture render examples/conveyor.test.luau
+```
+
+[Export a replay, change the camera and see the limits](docs/capture.md).
+
 ## For coding agents
 
-Run `rbx-headless mcp --empty` through an MCP client, or replace `--empty` with `--project /absolute/path/to/default.project.json`. The local stdio server exposes 13 tools. An agent can join players, run Luau as one client, simulate a remote call, then restore a snapshot and try a different outcome. [Configure an agent and try a session](docs/mcp.md).
+The [rbx-headless skill](skills/rbx-headless/SKILL.md) keeps capture off unless requested. Copy `skills/rbx-headless` to `~/.codex/skills/rbx-headless` or `$HOME\.codex\skills\rbx-headless` in PowerShell. Start a fresh chat and use `$rbx-headless`. With Python 3.9+ and authenticated GitHub CLI access, the skill checks the private main branch once per task and asks before installing changes. Offline tests continue without the check. The CLI itself never checks for updates.
+
+For persistent sessions, [set_capture](docs/mcp.md#record-a-session) can switch between off, replay and render.
+
+
+Run `rbx-headless mcp --empty` through an MCP client, or replace `--empty` with `--project /absolute/path/to/default.project.json`. The local stdio server exposes 14 tools. An agent can join players, run Luau as one client, simulate a remote call, then restore a snapshot and try a different outcome. [Configure an agent and try a session](docs/mcp.md).
 
 ## Performance
 
-In [five paired launches](benchmarks/README.md) on an Apple M4 Pro, the same 42 logic checks returned a passing result in a median **34 ms** with rbx-headless and **2.80 s** with Studio. The advantage comes from avoiding editor startup. In an already loaded session, Studio ran each pass faster.
+In [five paired launches with v0.2.0](benchmarks/README.md) on an Apple M4 Pro, the same 42 logic checks returned a passing result in a median **34 ms** with rbx-headless and **2.80 s** with Studio. The advantage comes from avoiding editor startup. In an already loaded session, Studio ran each pass faster.
 
 ## What the simulator covers
 
@@ -82,7 +108,7 @@ In [five paired launches](benchmarks/README.md) on an Apple M4 Pro, the same 42 
 | --- | --- |
 | Module logic, server rules, save retries | Live service quotas, real purchases and persistence |
 | Player joins, remote calls, client-specific state | Full replication, streaming and network timing |
-| Scheduled tasks and simulated Heartbeat | Physics, terrain, rendering and device input |
+| Scheduled tasks and simulated Heartbeat | Physics, terrain, native rendering and device input |
 
 Scripts start explicitly. Clients share a virtual clock and run cooperatively inside a test worker. Separate workers run in parallel. Test projects and agent commands must be trusted. [Read the runtime limits](docs/guide.md#runtime-behavior).
 

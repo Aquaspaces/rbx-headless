@@ -1,3 +1,4 @@
+use crate::capture::{Mode, Recorder};
 use anyhow::{Context, Result, ensure};
 use lune_roblox::document::{Document, DocumentKind};
 use lune_roblox::instance::{Instance, instance_to_lua, registry::InstanceRegistry};
@@ -21,18 +22,65 @@ pub fn run(args: &super::Args) -> Result<()> {
     if args.check {
         return check(&lua, game);
     }
-    let init = initialize(&lua, game, args).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (init, host) = initialize(&lua, game, args).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut capture = if args.capture != Mode::Off {
+        Some(Recorder::start(
+            &lua,
+            &host,
+            args.capture,
+            args.capture_dir
+                .as_deref()
+                .context("Missing capture directory")?,
+            args.fps,
+            args.seed,
+        )?)
+    } else {
+        None
+    };
     if args.session_worker {
         let mut stdout = io::stdout().lock();
         for line in io::stdin().lock().lines() {
             let line = line?;
-            let answer = match init.call::<String>(line) {
+            let request = serde_json::from_str::<Json>(&line)?;
+            if request["tool"] == "set_capture" {
+                let mut control = || -> Result<Json> {
+                    let mode: Mode = serde_json::from_value(request["mode"].clone())?;
+                    if mode == Mode::Off {
+                        let frames = capture.take().context("No active capture")?.finish()?;
+                        return Ok(json!({"frames":frames}));
+                    }
+                    ensure!(capture.is_none(), "Already capturing");
+                    let path = Path::new(request["dir"].as_str().context("Missing directory")?);
+                    capture = Some(Recorder::start(
+                        &lua, &host, mode, path, args.fps, args.seed,
+                    )?);
+                    Ok(json!({"mode":mode}))
+                };
+                let answer = match control() {
+                    Ok(v) => json!({"result":v}),
+                    Err(e) => json!({"error":format!("{e:#}")}),
+                };
+                writeln!(stdout, "{answer}")?;
+                stdout.flush()?;
+                continue;
+            }
+            let mut answer = match init.call::<String>(line) {
                 Ok(s) if s.len() <= 128 * 1024 => {
                     json!({"result":serde_json::from_str::<Json>(&s)?})
                 }
                 Ok(_) => json!({"error":"Tool output exceeds 128 KiB"}),
                 Err(e) => json!({"error":e.to_string().chars().take(8192).collect::<String>()}),
             };
+            if answer.get("error").is_some()
+                && let Some(recorder) = capture.take()
+            {
+                match recorder.finish() {
+                    Ok(frames) => answer["frames"] = json!(frames),
+                    Err(e) => {
+                        answer["error"] = json!(format!("{}; capture: {e:#}", answer["error"]))
+                    }
+                }
+            }
             writeln!(stdout, "{answer}")?;
             stdout.flush()?;
             if answer.get("error").is_some() {
@@ -51,8 +99,18 @@ pub fn run(args: &super::Args) -> Result<()> {
             fs::read_to_string(test).with_context(|| format!("Reading {}", test.display()))?,
         )
     };
-    init.call::<()>((source, name))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    let result = init
+        .call::<()>((source, name))
+        .map_err(|e| anyhow::anyhow!("{e}"));
+    if let Some(recorder) = capture
+        && let Err(e) = recorder.finish()
+    {
+        if let Err(test) = result {
+            anyhow::bail!("{test:#}\nCapture failed: {e:#}")
+        }
+        return Err(e.context("Capture failed"));
+    }
+    result
 }
 
 fn check(lua: &Lua, game: Instance) -> Result<()> {
@@ -90,7 +148,7 @@ fn check(lua: &Lua, game: Instance) -> Result<()> {
     Ok(())
 }
 
-fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<Function> {
+fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<(Function, Table)> {
     let globals = lua.globals();
     for item in lune_roblox::module(lua.clone())?.pairs::<String, Value>() {
         let (name, value) = item?;
@@ -241,7 +299,9 @@ fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<Fun
         .load(include_str!("agent.luau"))
         .set_name("@agent")
         .eval()?;
-    lua.load(include_str!("server.luau"))
+    let init = lua
+        .load(include_str!("server.luau"))
         .set_name("@server")
-        .call((host, scheduler, stores, clients, agent))
+        .call((host.clone(), scheduler, stores, clients, agent))?;
+    Ok((init, host))
 }

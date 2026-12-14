@@ -139,6 +139,7 @@ return function()
 	end
 	local heartbeat = signal()
 	local ticks = 0
+	local sample
 	local function run(fn)
 		testTask.spawn(fn)
 		while not failure do
@@ -148,10 +149,12 @@ return function()
 			end
 			if heartbeat:active() and (not nextTask or nextTask.at >= (ticks + 1) * frame) then
 				ticks += 1
+				if sample then sample(ticks * frame) end
 				now = ticks * frame
 				heartbeat:fire(frame)
 			elseif nextTask then
 				table.remove(queue, 1)
+				if sample and nextTask.at > now then sample(nextTask.at) end
 				now = nextTask.at
 				ticks = math.max(ticks, math.floor(now / frame))
 				resume(nextTask.co, table.unpack(nextTask.args, 1, nextTask.args.n))
@@ -165,5 +168,7 @@ return function()
 	end
 	return task, signal, heartbeat, run, function()
 		return now
-	end, testTask, sleep, within
+	end, testTask, sleep, within, function(callback)
+		sample = callback
+	end
 end

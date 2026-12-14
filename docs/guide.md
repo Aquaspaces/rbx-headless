@@ -97,8 +97,10 @@ The simulator uses one simplified budget across all operation types and stores. 
 - Use `headless.send(player, remote, ...)` to fire a RemoteEvent's server handlers. Inspect `headless.messages` for outgoing events. Each entry has `remote`, `player`, and packed `args`. Simulated clients run in the same worker.
 - `task.wait`, delayed callbacks, `os.clock`, and Heartbeat use virtual time. The scheduler waits for tasks launched directly through the test file's task API. Background jobs started by modules or signal handlers only run while the test is active. Wait explicitly for their effects. Uncaught task errors fail the test. A missing WaitForChild without a timeout raises after five simulated seconds.
 - Legacy `[AUTOTEST] FAIL` output fails the run. A driver printing `[AUTOTEST] PASS` must finish with an `[AUTOTEST] SUMMARY` containing `failed=0`.
-- The server shims model selected Roblox APIs for logic tests. Unsupported members can raise errors. Physics, terrain simulation, rendering, real purchases, device input and full network replication require engine testing. No automatic Studio fallback occurs. Run trusted projects and tests only.
+- The server shims model selected Roblox APIs for logic tests. Unsupported members can raise errors. Physics, terrain simulation, native rendering, real purchases, device input and full network replication require engine testing. No automatic Studio fallback occurs. Run trusted projects and tests only.
 
+
+See [optional scene capture](capture.md) for replay recording and offscreen video.
 
 ## Troubleshooting
 

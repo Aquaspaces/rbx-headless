@@ -1,0 +1,8 @@
+# Install a user-approved update
+
+Use this procedure only after the user explicitly approves the version and revision from the check. A new request or silence is not approval. Do not run downloaded code before that approval.
+
+1. Check the local binary path and the resolved skill directory. Preserve local edits and any symlink. If a source checkout is dirty, diverged or on a different branch, leave it alone. Explain the conflict instead of forcing a reset.
+2. Use a clean checkout of `Intelfy-Co/rbx-headless`. For an existing linked skill, verify the origin first. Otherwise clone with `gh repo clone Intelfy-Co/rbx-headless` into a fresh directory. Fetch main, then compare `git rev-parse origin/main` with the full approved revision. If main moved, repeat the check and ask again for the new revision. Fast-forward a clean main with `git merge --ff-only APPROVED_SHA`. Verify HEAD matches.
+3. Run `cargo test --locked --release --workspace` from the approved checkout. For a Cargo-managed installation run `cargo install --locked --path . --force`. For a standalone binary build with `cargo build --locked --release`, verify the built version and replace only the previously identified binary, preserving a backup. Windows uses `rbx-headless.exe`. If a prerequisite is missing, tell the user before installing additional tools.
+4. A linked skill already points to the updated files. For a copied skill, back up the existing folder outside the discovery directory and install the approved checkout's `skills/rbx-headless` folder in its place. Never discard local changes. Check the active `rbx-headless --version` and repeat the read-only update check. Report the result. Restart existing MCP sessions only when the user agrees to lose their state.
