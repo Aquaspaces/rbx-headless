@@ -356,3 +356,334 @@ fn bundled_shop_example() {
             .contains("Checkout passed")
     );
 }
+
+#[test]
+fn play_saved_places_and_rojo_with_isolated_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let test = Path::new("examples/play/round.test.luau")
+        .canonicalize()
+        .unwrap();
+    for name in ["local.rbxl", "local.rbxlx"] {
+        let path = dir.path().join(name);
+        let built = Command::new("rojo")
+            .args(["build", "examples/play", "-o"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let result = run(
+            &[
+                "--play",
+                path.to_str().unwrap(),
+                "--players",
+                "3",
+                test.to_str().unwrap(),
+                "--fail-on-warn",
+                "--repeat",
+                "2",
+            ],
+            0,
+        );
+        for r in result["results"].as_array().unwrap() {
+            assert_eq!(r["simulation"]["messages"], 3);
+            assert_eq!(
+                r["simulation"]["clientScripts"].as_array().unwrap().len(),
+                13
+            );
+            assert_eq!(r["simulation"]["players"], 3);
+        }
+        if name == "local.rbxl" {
+            let r = invoke(dir.path(), &["--play", "--duration", "1"], 0);
+            assert_eq!(r["results"][0]["simulation"]["time"], 1);
+        }
+    }
+    let result = invoke(dir.path(), &["--play"], 2);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Multiple projects")
+    );
+    let r = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--server-only",
+            "--players",
+            "2",
+            "-e",
+            "assert(game.Players.Player2:GetAttribute('Joined') and game.Players.Player2.Character)",
+        ],
+        0,
+    );
+    assert_eq!(r["results"][0]["simulation"]["messages"], 0);
+}
+
+#[test]
+fn play_preserves_diagnostics_on_failures() {
+    let r = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "1",
+            "-e",
+            "warn('[AUTOTEST] World module failed: missing dependency')",
+        ],
+        1,
+    );
+    assert_eq!(r["results"][0]["simulation"]["warnings"], 1);
+    let r = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "1",
+            "-e",
+            "headless.client(game.Players.Player1,[[error('client error')]])",
+        ],
+        1,
+    );
+    assert!(
+        r["results"][0]["log"]
+            .as_str()
+            .unwrap()
+            .contains("client error")
+    );
+    assert_eq!(r["results"][0]["simulation"]["players"], 1);
+}
+
+#[test]
+fn play_accepts_only_local_numeric_model_fixtures_and_reports_missing_ones() {
+    let models = tempfile::tempdir().unwrap();
+    fs::write(models.path().join("42.rbxmx"),r#"<roblox version="4"><Item class="Part" referent="RBX1"><Properties><string name="Name">Example</string></Properties></Item></roblox>"#).unwrap();
+    let fixture = models.path().to_str().unwrap();
+    let src = r#"local service=game:GetService("InsertService")
+        local a=service:LoadAsset(42)
+        assert(a.Example:IsA("Part"))
+        a:Destroy()
+        assert(service:LoadAsset(42).Example:IsA("Part"))"#;
+    run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--strict",
+            "--assets",
+            fixture,
+            "--duration",
+            "1",
+            "-e",
+            src,
+        ],
+        0,
+    );
+    let r = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--strict",
+            "--assets",
+            fixture,
+            "-e",
+            "assert(not pcall(function() game:GetService('InsertService'):LoadAsset(43) end))",
+        ],
+        1,
+    );
+    assert_eq!(r["results"][0]["simulation"]["limits"]["missingAsset"], 1);
+    let r = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--strict",
+            "--duration",
+            "0",
+        ],
+        1,
+    );
+    assert_eq!(
+        r["results"][0]["simulation"]["waiting"][0],
+        "Players.Player1.Score"
+    );
+}
+
+#[test]
+fn play_keyboard_and_character_are_local_to_the_recipient() {
+    run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "2",
+            "-e",
+            r#"
+        local p=game.Players.Player1
+        local q=game.Players.Player2
+        headless.client(p,[[game:GetService("UserInputService").InputBegan:Connect(function(input) _G.key=input.KeyCode end)]])
+        headless.key(p,Enum.KeyCode.E,true)
+        local check=[[return game:GetService("UserInputService"):IsKeyDown(Enum.KeyCode.E)]]
+        assert(headless.client(p,check) and not headless.client(q,check))
+        assert(headless.client(p,"return _G.key==Enum.KeyCode.E"))
+        headless.key(p,Enum.KeyCode.E,false)
+        assert(not headless.client(p,check))
+    "#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn play_maps_fresh_remote_references_and_keeps_server_storage_private() {
+    run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "1",
+            "-e",
+            r#"
+        local p=game.Players.Player1
+        local ready=game.ReplicatedStorage.Ready
+        local remote=Instance.new("RemoteEvent")
+        remote.Name="Check" remote.Parent=game.ReplicatedStorage
+        task.wait(.1)
+        headless.client(p,[[
+            game.ReplicatedStorage.Check.OnClientEvent:Connect(function(data)
+                assert(data.part.Parent==workspace.Build and data.part.Name=="Wheel")
+                assert(data.secret==nil)
+                _G.delivered=true
+            end)
+        ]])
+        local m=Instance.new("Model") m.Name="Build" m.Parent=workspace
+        local part=Instance.new("Part") part.Name="Wheel" part.Parent=m
+        local private=Instance.new("Part") private.Parent=game:GetService("ServerStorage")
+        remote:FireClient(p,{part=part,secret=private})
+        assert(headless.client(p,"return _G.delivered"))
+    "#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn play_handles_late_replication_and_distinguishes_unresolved_startup() {
+    run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "1",
+            "-e",
+            r#"
+        task.delay(6,function()
+            local v=Instance.new("Folder")
+            v.Name="Late"
+            v.Parent=workspace
+        end)
+        assert(headless.client(game.Players.Player1,[[return workspace:WaitForChild("Late").Name]])=="Late")
+    "#,
+        ],
+        0,
+    );
+    let r = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "1",
+            "-e",
+            r#"
+        headless.startClient(game.Players.Player1,[[workspace:WaitForChild("Never")]])
+        task.wait(6)
+    "#,
+        ],
+        1,
+    );
+    assert!(
+        r["results"][0]["log"]
+            .as_str()
+            .unwrap()
+            .contains("Workspace.Never")
+    );
+}
+
+#[test]
+fn play_control_adapter_tracks_pressed_keys() {
+    run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--players",
+            "1",
+            "-e",
+            r#"
+        local p=game.Players.Player1
+        headless.key(p,Enum.KeyCode.W,true)
+        assert(headless.client(p,[[
+            local ctl=require(game.Players.LocalPlayer.PlayerScripts.PlayerModule):GetControls()
+            assert(ctl:GetMoveVector()==-Vector3.zAxis)
+            ctl:Disable()
+            return ctl:GetMoveVector()==Vector3.zero
+        ]]))
+        assert(headless.status().limits.keyboardControls==1)
+    "#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn input_priority_and_local_product_data() {
+    run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "-e",
+            r#"
+        local p = game.Players.Player1
+        headless.products={[17]={Name="Trial"}}
+        headless.client(p,[[
+            local m=game:GetService("MarketplaceService")
+            assert(m:GetProductInfo(17).Name=="Trial")
+            local c=game:GetService("ContextActionService")
+            c:BindActionAtPriority("first",function() _G.winner=1 return Enum.ContextActionResult.Sink end,false,3000,Enum.KeyCode.E)
+            c:BindAction("second",function() _G.winner=2 end,false,Enum.KeyCode.E)
+        ]])
+        headless.key(p,Enum.KeyCode.E,true)
+        assert(headless.client(p,"return _G.winner")==1)
+    "#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn play_clock_warmup_is_explicit_and_reported() {
+    let report = run(
+        &[
+            "--play",
+            "-p",
+            "examples/play",
+            "--warmup",
+            "3",
+            "--duration",
+            "1",
+            "-e",
+            "assert(os.clock()==3)",
+        ],
+        0,
+    );
+    assert_eq!(report["results"][0]["simulation"]["warmup"], 3);
+    assert_eq!(report["results"][0]["simulation"]["time"], 4);
+}

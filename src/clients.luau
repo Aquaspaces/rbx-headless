@@ -2,6 +2,7 @@
 -- The scheduler interleaves them on the same virtual server clock.
 return function(host, headless, compile, shared, task, testTask, within, signal, eventProperty, callbackProperty)
 	local players = game:GetService("Players")
+	host.clientScripts = {}
 	local clients, byGame = {}, {}
 	local services = {
 		"Players",
@@ -12,6 +13,8 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		"StarterPlayer",
 		"StarterGui",
 		"SoundService",
+		"Teams",
+		"StarterPack",
 	}
 	local function clientOf(instance)
 		return byGame[instance:FindFirstAncestorOfClass("DataModel")]
@@ -23,6 +26,28 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		return self.Parent == game
 	end)
 
+	function host.original(obj)
+		local c = clientOf(obj)
+		if c then
+			return c.reverse[obj]
+		end
+	end
+	function host.replica(workspace, part)
+		local c = byGame[workspace.Parent]
+		if c then
+			return c.forward[part]
+		end
+		return nil
+	end
+	local function hidden(c, child)
+		if child.ClassName == "Script" then
+			return child.RunContext ~= Enum.RunContext.Client
+		end
+		if child.ClassName == "PlayerGui" or child.ClassName == "Backpack" or child.ClassName == "StarterGear" then
+			return child.Parent ~= c.player
+		end
+		return false
+	end
 	local function mirror(c, original, replica)
 		c.forward[original] = replica
 		c.reverse[replica] = original
@@ -30,7 +55,7 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		local copies = replica:GetChildren()
 		for i, child in children do
 			local clone = copies[i]
-			if child.ClassName == "Script" then
+			if hidden(c, child) then
 				clone:Destroy()
 			else
 				mirror(c, child, clone)
@@ -39,6 +64,31 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 	end
 	local function syncNode(c, original, replica, visited)
 		visited[original] = true
+		if original:IsA("BasePart") then
+			if original.CFrame ~= replica.CFrame then
+				replica.CFrame = original.CFrame
+			end
+			if original.Size ~= replica.Size then
+				replica.Size = original.Size
+			end
+			if original.CanCollide ~= replica.CanCollide then
+				replica.CanCollide = original.CanCollide
+			end
+			if original.CanQuery ~= replica.CanQuery then
+				replica.CanQuery = original.CanQuery
+			end
+			replica.AssemblyLinearVelocity = original.AssemblyLinearVelocity
+			if original.AssemblyAngularVelocity ~= Vector3.zero then
+				replica.AssemblyAngularVelocity = original.AssemblyAngularVelocity
+			end
+		elseif original:IsA("Humanoid") then
+			if original.MaxHealth ~= replica.MaxHealth then
+				replica.MaxHealth = original.MaxHealth
+			end
+			if original.Health ~= replica.Health then
+				replica.Health = original.Health
+			end
+		end
 		local attrs = original:GetAttributes()
 		local last = c.attributes[original] or {}
 		for key in last do
@@ -59,7 +109,7 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 			c.values[original] = original.Value
 		end
 		for _, child in original:GetChildren() do
-			if child.ClassName == "Script" then
+			if hidden(c, child) then
 				continue
 			end
 			local clone = c.forward[child]
@@ -82,8 +132,43 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		for _, name in services do
 			local source = game:GetService(name)
 			local dest = c.game:GetService(name)
+			if not c.forward[source] and name == "Lighting" then
+				for _, field in
+					{
+						"ClockTime",
+						"Ambient",
+						"OutdoorAmbient",
+						"FogColor",
+						"FogStart",
+						"FogEnd",
+						"Brightness",
+						"GeographicLatitude",
+						"ExposureCompensation",
+						"EnvironmentDiffuseScale",
+						"EnvironmentSpecularScale",
+						"ColorShift_Top",
+						"ColorShift_Bottom",
+						"GlobalShadows",
+					}
+				do
+					dest[field] = source[field]
+				end
+			end
 			c.forward[source], c.reverse[dest] = dest, source
 			syncNode(c, source, dest, visited)
+		end
+		for _, player in players:GetPlayers() do
+			local target = c.forward[player]
+			local current = c.forward[player.Character]
+			if target and target.Character ~= current then
+				if target.Character then
+					target.CharacterRemoving:fire(target.Character)
+				end
+				target.Character = current
+				if current then
+					target.CharacterAdded:fire(current)
+				end
+			end
 		end
 		for original, replica in c.forward do
 			if not visited[original] then
@@ -110,6 +195,9 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		world.GameId, world.PlaceId, world.JobId = game.GameId, game.PlaceId, game.JobId
 		c = {
 			game = world,
+			RaycastParams = shared.RaycastParams,
+			OverlapParams = shared.OverlapParams,
+			TweenInfo = shared.TweenInfo,
 			player = p,
 			forward = {},
 			reverse = {},
@@ -137,11 +225,18 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		end
 		local env = {
 			game = world,
+			RaycastParams = shared.RaycastParams,
+			OverlapParams = shared.OverlapParams,
+			TweenInfo = shared.TweenInfo,
 			workspace = world:GetService("Workspace"),
 			_G = {},
 			shared = {},
 			os = table.clone(shared.os),
 			time = shared.time,
+			tick = shared.tick,
+			elapsedTime = shared.time,
+			Game = world,
+			Workspace = world:GetService("Workspace"),
 			math = clientMath,
 			Random = {
 				new = function(seed)
@@ -157,6 +252,9 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		}
 		c.globals = setmetatable(env, { __index = getfenv(0) })
 		return c
+	end
+	function host.onClient(player, fn)
+		return within(ensureClient(player), task.spawn, fn)
 	end
 	function headless.clientGame(player)
 		return ensureClient(player).game
@@ -222,7 +320,13 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 	local function chunk(c, source)
 		if typeof(source) == "Instance" then
 			local script = c.forward[source] or source
-			assert(script:IsA("LocalScript") and script:IsDescendantOf(c.game), "Expected a replicated LocalScript")
+			assert(
+				(
+					script:IsA("LocalScript")
+					or (script.ClassName == "Script" and script.RunContext == Enum.RunContext.Client)
+				) and script:IsDescendantOf(c.game),
+				"Expected a replicated LocalScript"
+			)
 			return compile(script.Source, script:GetFullName(), script, nil, false, c)
 		end
 		return compile(source, "client-" .. c.player.UserId, nil, nil, false, c)
@@ -242,6 +346,234 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		return within(c, task.spawn, chunk(c, source), sendArgs(c.forward, ...))
 	end
 
+	local function startCopies(c)
+		local p = c.forward[c.player]
+		if not p then
+			return
+		end
+		local function startUnder(root, locals)
+			if not root then
+				return
+			end
+			local scripts = {}
+			for _, s in root:GetDescendants() do
+				if
+					not c.started[s]
+					and ((locals and s.ClassName == "LocalScript") or (s.ClassName == "Script" and s.RunContext == Enum.RunContext.Client))
+					and not s.Disabled
+				then
+					table.insert(scripts, s)
+				end
+			end
+			table.sort(scripts, function(a, b)
+				return a:GetFullName() < b:GetFullName()
+			end)
+			for _, s in scripts do
+				if s.Parent and not s.Disabled and not c.started[s] then
+					c.started[s] = true
+					table.insert(host.clientScripts, tostring(c.player.UserId) .. "/" .. s:GetFullName())
+					headless.startClient(c.player, s)
+				end
+			end
+		end
+		startUnder(c.game:GetService("ReplicatedFirst"), true)
+		startUnder(c.game:GetService("ReplicatedStorage"), false)
+		startUnder(c.game:GetService("Workspace"), false)
+		startUnder(p:FindFirstChild("PlayerScripts"), true)
+		startUnder(p:FindFirstChild("PlayerGui"), true)
+		startUnder(p:FindFirstChild("Backpack"), true)
+		startUnder(p.Character, true)
+	end
+	function host.launchClient(player)
+		local c = ensureClient(player)
+		c.started = {}
+		local p = c.forward[player]
+		local scripts = Instance.new("PlayerScripts")
+		scripts.Parent = p
+		local src = c.game:GetService("StarterPlayer"):FindFirstChild("StarterPlayerScripts")
+		if src then
+			for _, obj in src:GetChildren() do
+				obj:Clone().Parent = scripts
+			end
+		end
+		-- A local input adapter, only when the game supplies no PlayerModule.
+		if not scripts:FindFirstChild("PlayerModule") then
+			local module = Instance.new("ModuleScript")
+			module.Name = "PlayerModule"
+			module.Source = [[
+				local service=game:GetService("UserInputService")
+				local controls={enabled=true}
+				function controls:Enable(value) self.enabled=value~=false end
+				function controls:Disable() self.enabled=false end
+				function controls:GetMoveVector()
+					if not self.enabled then return Vector3.zero end
+					local function axis(k) return if service:IsKeyDown(k) then 1 else 0 end
+					local movement=Vector3.new(axis(Enum.KeyCode.D)-axis(Enum.KeyCode.A),0,axis(Enum.KeyCode.S)-axis(Enum.KeyCode.W))
+					return if movement.Magnitude>1 then movement.Unit else movement
+				end
+				return {GetControls=function() return controls end}
+			]]
+			module.Parent = scripts
+			c.controls = module
+		end
+		local world = c.game:GetService("Workspace")
+		local camera = world:FindFirstChildOfClass("Camera") or Instance.new("Camera")
+		camera.Parent = world
+		world.CurrentCamera = camera
+		startCopies(c)
+	end
+	-- Keep property writes incremental. A respawn needs the full character
+	-- remapping pass. Ordinary world edits only touch their changed subtrees.
+	local function forget(c, copy)
+		local function clear(item)
+			local original = c.reverse[item]
+			if original then
+				c.reverse[item], c.forward[original] = nil, nil
+				c.attributes[original], c.values[original] = nil, nil
+			end
+		end
+		for _, child in copy:GetDescendants() do
+			clear(child)
+		end
+		clear(copy)
+		copy.Parent = nil
+	end
+	local function move(c, obj)
+		local dest = c.forward[obj.Parent]
+		local copy = c.forward[obj]
+		if not dest or hidden(c, obj) then
+			if copy then
+				forget(c, copy)
+			end
+			return false
+		end
+		if copy then
+			copy.Parent = dest
+			return false
+		end
+		copy = obj:Clone()
+		mirror(c, obj, copy)
+		copy.Parent = dest
+		syncNode(c, obj, copy, {})
+		return obj:IsA("BaseScript") or obj:FindFirstChildWhichIsA("BaseScript", true) ~= nil
+	end
+	function host.autoSync(heartbeat)
+		local changed, moved, structure = {}, {}, false
+		host.replicate = function(obj, k)
+			if k == "Parent" then
+				for _, c in clients do
+					if c.forward[obj] or c.forward[obj.Parent] or moved[obj.Parent] then
+						moved[obj] = true
+						break
+					end
+				end
+				return
+			end
+			for _, c in clients do
+				if c.forward[obj] then
+					if k == "Character" or k == "Disabled" then
+						structure = true
+					end
+					changed[obj] = changed[obj] or {}
+					changed[obj][k] = true
+					break
+				end
+			end
+		end
+		heartbeat:Connect(function()
+			if not structure and not next(changed) and not next(moved) then
+				return
+			end
+			local full, batch, parents = structure, changed, moved
+			structure, changed, moved = false, {}, {}
+			for _, c in clients do
+				local rescan = full
+				if full then
+					sync(c)
+				else
+					for obj in parents do
+						if not parents[obj.Parent] and move(c, obj) then
+							rescan = true
+						end
+					end
+				end
+				for obj, keys in batch do
+					local copy = c.forward[obj]
+					if not copy then
+						continue
+					end
+					for k in keys do
+						if k:sub(1, 1) == "#" then
+							local tag = k:sub(2)
+							if obj:HasTag(tag) then
+								copy:AddTag(tag)
+							else
+								copy:RemoveTag(tag)
+							end
+						elseif k:sub(1, 1) == "@" then
+							local attr = k:sub(2)
+							local v = obj:GetAttribute(attr)
+							copy:SetAttribute(attr, v)
+							if c.attributes[obj] then
+								c.attributes[obj][attr] = v
+							end
+						else
+							local v = obj[k]
+							if typeof(v) == "Instance" then
+								v = c.forward[v]
+							end
+							if copy[k] ~= v then
+								copy[k] = v
+							end
+						end
+					end
+				end
+				if rescan and c.started then
+					startCopies(c)
+				end
+			end
+		end)
+	end
+
+	-- A server can send a newly parented instance in the same turn. Map the
+	-- nearest new public subtree before translating the payload. Never copy
+	-- a private service, another player's GUI or a server script.
+	local function clientArgs(c, ...)
+		local function prepare(value)
+			if typeof(value) == "Instance" then
+				if c.forward[value] then
+					return
+				end
+				local root = value
+				while root.Parent and not c.forward[root.Parent] do
+					if root == game or hidden(c, root) then
+						return
+					end
+					root = root.Parent
+				end
+				if root.Parent and not hidden(c, root) then
+					move(c, root)
+				end
+			end
+		end
+		local seen = {}
+		local function visit(v)
+			if type(v) == "table" then
+				assert(not seen[v], "Cyclic remote payload")
+				seen[v] = true
+				for _, item in v do
+					visit(item)
+				end
+				seen[v] = nil
+			elseif typeof(v) == "Instance" then
+				prepare(v)
+			end
+		end
+		for i = 1, select("#", ...) do
+			visit(select(i, ...))
+		end
+		return sendArgs(c.forward, ...)
+	end
 	eventProperty("RemoteEvent", "OnServerEvent")
 	eventProperty("RemoteEvent", "OnClientEvent")
 	callbackProperty("RemoteFunction", "OnServerInvoke")
@@ -260,7 +592,7 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		table.insert(headless.messages, { remote = self, player = player, args = transfer(table.pack(...)) })
 		local c = clients[player]
 		if c and c.forward[self] then
-			c.forward[self].OnClientEvent:fire(sendArgs(c.forward, ...))
+			c.forward[self].OnClientEvent:fire(clientArgs(c, ...))
 		end
 	end)
 	host.method("RemoteEvent", "FireAllClients", function(self, ...)
@@ -271,12 +603,12 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 	host.method("RemoteFunction", "InvokeServer", function(self, ...)
 		local c = assert(clientOf(self), "InvokeServer requires a connected client")
 		local remote = assert(c.reverse[self], "Remote is not replicated")
-		return sendArgs(c.forward, call(nil, remote.OnServerInvoke, c.player, sendArgs(c.reverse, ...)))
+		return clientArgs(c, call(nil, remote.OnServerInvoke, c.player, sendArgs(c.reverse, ...)))
 	end)
 	host.method("RemoteFunction", "InvokeClient", function(self, player, ...)
 		assert(not clientOf(self), "InvokeClient requires a server")
 		local c = ensureClient(player)
 		local remote = assert(c.forward[self], "Remote is not replicated")
-		return sendArgs(c.reverse, call(c, remote.OnClientInvoke, sendArgs(c.forward, ...)))
+		return sendArgs(c.reverse, call(c, remote.OnClientInvoke, clientArgs(c, ...)))
 	end)
 end

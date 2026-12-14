@@ -1,0 +1,502 @@
+use std::process::Command;
+
+fn run(args: &[&str], code: &str, success: bool) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_rbx-headless"))
+        .args(args)
+        .args(["--eval", code])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.success(), success, "{text}");
+    text
+}
+fn test(code: &str) {
+    run(&["--empty"], code, true);
+}
+#[test]
+fn casts_and_lifecycle() {
+    test(
+        r#"
+ local V=Vector3.new
+ local p=Instance.new("Part")
+ p.Anchored=true p.Size=V(6,6,2) p.Position=V(0,0,10)
+ local folder=Instance.new("Folder") folder.Parent=workspace p.Parent=folder
+ local dir=V(0,0,20)
+ local hit=workspace:Raycast(Vector3.zero,dir)
+ assert(hit.Instance==p and math.abs(hit.Distance-9)<0.001 and hit.Normal.Z<-.99)
+ local ball=workspace:Spherecast(Vector3.zero,2,dir)
+ assert(ball.Instance==p and math.abs(ball.Distance-7)<0.01 and math.abs(ball.Position.Z-9)<.01)
+ local q=RaycastParams.new() q.FilterDescendantsInstances={folder}
+ assert(not workspace:Raycast(Vector3.zero,dir,q))
+ q.FilterType=Enum.RaycastFilterType.Include
+ assert(workspace:Raycast(Vector3.zero,dir,q).Instance==p)
+ local probe=Instance.new("Part")
+ probe.Position=p.Position probe.Size=Vector3.one probe.CanQuery=false probe.CanCollide=false probe.Parent=workspace
+ assert(workspace:GetPartsInPart(probe,q)[1]==p)
+ p.Position=V(10,0,10)
+ assert(not workspace:Raycast(Vector3.zero,dir) and #workspace:GetPartsInPart(probe)==0)
+ p.CFrame=CFrame.new(0,0,10)*CFrame.Angles(0,math.pi/2,0)
+ assert(math.abs(workspace:Raycast(Vector3.zero,dir).Distance-7)<.001)
+ p.CanCollide=false p.CanQuery=false
+ assert(not workspace:Raycast(Vector3.zero,dir))
+ p.CanQuery=true
+ q.RespectCanCollide=true
+ assert(not workspace:Raycast(Vector3.zero,dir,q))
+ assert(workspace:Raycast(Vector3.zero,dir).Instance==p)
+ folder.Parent=nil assert(not workspace:Raycast(Vector3.zero,dir))
+ folder.Parent=workspace assert(workspace:Raycast(Vector3.zero,dir))
+ folder:Destroy()
+ p.CFrame=CFrame.identity
+ assert(not p.Parent and not workspace:Raycast(Vector3.zero,dir))
+ assert(not pcall(function() p.Parent=workspace end))
+ "#,
+    );
+}
+#[test]
+fn navigation_and_blocked_routes() {
+    test(include_str!("../examples/navigation.test.luau"));
+    test(
+        r#"
+ local V=Vector3.new
+ local function part(at,size)
+  local p=Instance.new("Part")
+  p.Size=size p.Position=at p.Anchored=true p.Parent=workspace
+  return p
+ end
+ part(V(0,-1,0),V(40,2,40))
+ local barrier=part(V(0,10,0),V(1,20,50))
+ local path=game:GetService("PathfindingService"):CreatePath({AgentCanJump=false})
+ path:ComputeAsync(V(-10,3,0),V(10,3,0))
+ assert(path.Status==Enum.PathStatus.NoPath and #path:GetWaypoints()==0)
+ barrier:Destroy()
+ path:ComputeAsync(V(-10,3,0),V(10,3,0))
+ assert(path.Status==Enum.PathStatus.Success)
+ "#,
+    );
+}
+#[test]
+fn character_replication_and_events() {
+    test(
+        r#"
+ local p=game.Players:GetPlayers()[1]
+ local count=0
+ p.CharacterAdded:Connect(function() count+=1 end)
+ local floor=Instance.new("Part")
+ floor.Name="Floor" floor.Anchored=true floor.Size=Vector3.new(80,1,80)
+ floor.Position=Vector3.new(0,-0.5,0) floor.Parent=workspace
+ p:LoadCharacter()
+ local model=p.Character
+ local root=model.HumanoidRootPart
+ local h=model.Humanoid
+ assert(game.Players:GetPlayerFromCharacter(model)==p)
+ task.wait(0.5)
+ assert(math.abs(root.Position.Y-3)<.05,tostring(root.Position))
+ headless.sync()
+ h.Jump=true
+ task.wait(.15)
+ assert(root.Position.Y>4)
+ task.wait(.7)
+ h:MoveTo(Vector3.new(10,3,0))
+ assert(h.MoveToFinished:Wait())
+ headless.sync()
+ assert(headless.client(p,[=[
+    local m=game.Players.LocalPlayer.Character
+    local params=RaycastParams.new()
+    params.FilterDescendantsInstances={m}
+    return m.HumanoidRootPart.Position.X>9 and workspace:Raycast(m.HumanoidRootPart.Position,Vector3.new(0,-10,0),params).Instance==workspace.Floor
+ ]=]))
+ local hits=0
+ h.Died:Once(function() hits+=1 end)
+ h:TakeDamage(1000)
+ assert(hits==1)
+ p:LoadCharacter()
+ assert(not model.Parent and count==2)
+ "#,
+    );
+}
+#[test]
+fn http_fixture_is_mandatory_and_warnings_can_fail_ci() {
+    test(
+        r#"
+ local http=game:GetService("HttpService")
+ assert(not pcall(function() http:GetAsync("https://example.invalid") end))
+ headless.http=function(method,url,body) return method..url..body end
+ assert(http:PostAsync("/local","ok")=="POST/localok")
+ "#,
+    );
+    assert!(
+        run(
+            &["--empty", "--fail-on-warn"],
+            "warn('unhandled spawn')",
+            false
+        )
+        .contains("warning(s) emitted")
+    );
+    run(
+        &["--plain"],
+        "assert(Color3==nil and game==nil and Vector3==nil)",
+        true,
+    );
+}
+#[test]
+fn pcg_stream_is_independent_and_repeatable() {
+    test(
+        r#"
+ local r=Random.new(105)
+ math.randomseed(105)
+ for i=1,30 do
+  assert(r:NextNumber()==math.random())
+  assert(r:NextInteger(1,99)==math.random(1,99))
+ end
+ "#,
+    );
+}
+#[test]
+fn late_heartbeat_does_not_resurrect_destroyed_models() {
+    test(
+        r#"
+ local m=Instance.new("Model")
+ local p=Instance.new("Part")
+ m.Parent=workspace
+ p.Parent=m p.Position=Vector3.new(0,5,0)
+ m.PrimaryPart=p
+ local old=m:GetPivot()
+ assert(workspace:Raycast(Vector3.zero,Vector3.yAxis*10))
+ m:Destroy()
+ assert(m:GetPivot()==old)
+ m:PivotTo(CFrame.new(0,4,0))
+ assert(not workspace:Raycast(Vector3.zero,Vector3.yAxis*10))
+ m:Destroy()
+ "#,
+    );
+}
+
+#[test]
+fn waypoint_spacing_keeps_corners_and_skips_redundant_points() {
+    test(
+        r#"
+ local V=Vector3.new
+ local floor=Instance.new("Part")
+ floor.Anchored=true floor.Size=V(80,2,80) floor.Position=V(0,-1,0) floor.Parent=workspace
+ local svc=game:GetService("PathfindingService")
+ local function plan(spacing)
+  local path=svc:CreatePath({WaypointSpacing=spacing,AgentHeight=6,AgentRadius=2})
+  path:ComputeAsync(V(-20,3,0),V(20,3,0))
+  assert(path.Status==Enum.PathStatus.Success)
+  return path:GetWaypoints()
+ end
+ local short=plan(4)
+ local long=plan(10)
+ assert(#long < #short and #long==6, #long)
+ local wall=Instance.new("Part")
+ wall.Anchored=true wall.Position=V(0,6,0) wall.Size=V(2,12,24) wall.Parent=workspace
+ local around=plan(100)
+ assert(#around>2)
+ for i=2,#around do
+  local start=around[i-1].Position
+  assert(not workspace:Spherecast(start,1.95,around[i].Position-start))
+ end
+ "#,
+    );
+}
+#[test]
+fn edge_approach_requires_clear_line_and_room_to_stand() {
+    test(
+        r#"
+ local V=Vector3.new
+ local floor=Instance.new("Part")
+ floor.Anchored=true floor.Size=V(50,2,50) floor.Position=V(0,-1,0) floor.Parent=workspace
+ local wall=Instance.new("Part")
+ wall.Anchored=true wall.Position=V(0,6,0) wall.Size=V(.1,12,60) wall.Parent=workspace
+ local path=game:GetService("PathfindingService"):CreatePath({AgentRadius=2,AgentHeight=6})
+ path:ComputeAsync(V(-16,3,0),V(-1,3,0))
+ assert(path.Status==Enum.PathStatus.Success)
+ local points=path:GetWaypoints()
+ local last=points[#points].Position
+ assert(last.X < -2 and last.X >= -3.5 and math.abs(last.Z)<.01, tostring(last))
+ path:ComputeAsync(V(-16,3,0),V(.1,3,0))
+ assert(path.Status==Enum.PathStatus.NoPath)
+ "#,
+    );
+}
+#[test]
+fn narrow_door_between_grid_lines_respects_agent_width() {
+    test(
+        r#"
+ local V=Vector3.new
+ local function solid(at,size)
+  local p=Instance.new("Part")
+  p.Anchored=true p.Size=size p.Position=at p.Parent=workspace
+ end
+ solid(V(0,-1,0),V(64,2,64))
+ solid(V(0,6,23.5),V(10,12,40))
+ solid(V(0,6,-19.5),V(10,12,40))
+ for _,radius in {1,2} do
+  local path=game:GetService("PathfindingService"):CreatePath({AgentRadius=radius,AgentHeight=6,WaypointSpacing=4})
+  path:ComputeAsync(V(-16,3,0),V(16,3,0))
+  assert((path.Status==Enum.PathStatus.Success)==(radius==1))
+ end
+ "#,
+    );
+}
+
+#[test]
+fn groups_tags_events_and_terrain() {
+    test(
+        r#"
+        local physics=game:GetService("PhysicsService")
+        physics:RegisterCollisionGroup("NoRay")
+        physics:CollisionGroupSetCollidable("NoRay","Default",false)
+        assert(not physics:CollisionGroupsAreCollidable("Default","NoRay"))
+        local tags=game:GetService("CollectionService")
+        local n=0
+        tags:GetInstanceAddedSignal("Gem"):Connect(function() n+=1 end)
+        tags:GetInstanceRemovedSignal("Gem"):Connect(function() n-=1 end)
+        local p=Instance.new("Part")
+        p:AddTag("Gem")
+        p.Anchored=true p.Position=Vector3.new(0,10,0) p.Size=Vector3.one*4
+        p.Parent=workspace
+        assert(n==1 and tags:GetTagged("Gem")[1]==p)
+        p:RemoveTag("Gem")
+        assert(n==0)
+        local q=RaycastParams.new()
+        q.CollisionGroup="NoRay"
+        assert(not workspace:Raycast(Vector3.zero,Vector3.yAxis*20,q))
+        assert(workspace:Raycast(Vector3.zero,Vector3.yAxis*20).Instance==p)
+        assert(#workspace:GetPartBoundsInRadius(p.Position,4)==1)
+        p:Destroy()
+        local t=workspace:FindFirstChildOfClass("Terrain") or Instance.new("Terrain")
+        t.Parent=workspace
+        t:FillBlock(CFrame.new(0,-2,0),Vector3.new(40,4,40),Enum.Material.Rock)
+        local hit=workspace:Raycast(Vector3.yAxis*8,-Vector3.yAxis*12)
+        assert(hit.Instance==t and hit.Material==Enum.Material.Rock)
+        t:Clear()
+        assert(not workspace:Raycast(Vector3.yAxis*8,-Vector3.yAxis*12))
+    "#,
+    );
+}
+
+#[test]
+fn terrain_edits_survive_partial_updates_and_clear() {
+    test(
+        r#"
+        local t=workspace.Terrain
+        local first=Region3.new(Vector3.new(-4,0,0),Vector3.new(0,4,4))
+        local other=Region3.new(Vector3.new(-4,-4,0),Vector3.new(0,0,4))
+        t:WriteVoxels(first,4,{{{Enum.Material.Grass}}},{{{.5}}})
+        t:WriteVoxels(other,4,{{{Enum.Material.Rock}}},{{{1}}})
+        local m,f=t:ReadVoxels(first,4)
+        assert(m.Size==Vector3.one and m[1][1][1]==Enum.Material.Grass and f[1][1][1]==.5)
+        local p=Vector3.new(-2,8,2)
+        local hit=workspace:Raycast(p,-Vector3.yAxis*16)
+        assert(hit.Instance==t and hit.Material==Enum.Material.Grass and hit.Position.Y==2)
+        t:WriteVoxels(first,4,{{{Enum.Material.Air}}},{{{0}}})
+        assert(workspace:Raycast(p,-Vector3.yAxis*16).Material==Enum.Material.Rock)
+        t:Clear()
+        assert(t:ReadVoxels(other,4)[1][1][1]==Enum.Material.Air)
+        assert(not workspace:Raycast(p,-Vector3.yAxis*16))
+    "#,
+    )
+}
+
+#[test]
+fn touch_transitions_fire_once_and_ignore_anchored_pairs() {
+    test(
+        r#"
+        local a,b=Instance.new("Part"),Instance.new("Part")
+        a.Anchored=true a.CanCollide=false a.Parent=workspace
+        b.Anchored=true b.Parent=workspace
+        local begin,finish=0,0
+        a.Touched:Connect(function(part) assert(part==b) begin+=1 end)
+        a.TouchEnded:Connect(function(part) assert(part==b) finish+=1 end)
+        task.wait(.1)
+        assert(begin==0)
+        b.Anchored=false
+        task.wait(.1)
+        assert(begin==1 and finish==0)
+        b.Position=Vector3.xAxis*25
+        task.wait(.1)
+        assert(begin==1 and finish==1)
+    "#,
+    )
+}
+
+#[test]
+fn coincident_shapes_follow_order_of_insertion_after_index_activation() {
+    test(
+        r#"
+        local v=Vector3.new(0,0,15)
+        assert(not workspace:Raycast(Vector3.zero,v))
+        local list={}
+        for i=1,24 do
+            local p=Instance.new("Part")
+            p.Position=Vector3.new(0,0,10) p.Size=Vector3.one p.Parent=workspace
+            table.insert(list,p)
+        end
+        for _,p in list do
+            assert(workspace:Raycast(Vector3.zero,v).Instance==p)
+            p:Destroy()
+        end
+    "#,
+    )
+}
+
+#[test]
+fn point_velocity_combines_translation_and_rotation() {
+    test(
+        r#"
+        local p=Instance.new("Part")
+        p.Position=Vector3.new(10,0,0)
+        p.AssemblyLinearVelocity=Vector3.new(1,0,0)
+        p.AssemblyAngularVelocity=Vector3.new(0,2,0)
+        assert(p:GetVelocityAtPosition(Vector3.new(13,0,0))==Vector3.new(1,0,-6))
+    "#,
+    );
+}
+
+fn route_test(code: &str) {
+    test(&format!(
+        r#"
+local V=Vector3.new
+local function part(pos,size)
+    local p=Instance.new("Part")
+    p.Size=size p.Position=pos p.Anchored=true p.Parent=workspace
+    return p
+end
+local function plan(a,b,jump,expected)
+    local path=game:GetService("PathfindingService"):CreatePath({{AgentRadius=1,AgentHeight=5,AgentCanJump=jump,WaypointSpacing=4}})
+    path:ComputeAsync(a,b)
+    assert(path.Status==(if expected then Enum.PathStatus.Success else Enum.PathStatus.NoPath),tostring(path.Status))
+    local points=path:GetWaypoints()
+    assert((#points>0)==expected)
+    return points
+end
+{code}
+"#
+    ))
+}
+#[test]
+fn airborne_endpoints_need_actual_ground() {
+    route_test(
+        r#"
+ part(V(0,-1,0),V(50,2,16))
+ local w=plan(V(-16,22,0),V(16,19,0),false,true)
+ assert(math.abs(w[#w].Position.Y-2.5)<0.01)
+ plan(V(0,3,0),V(36,22,0),true,false)
+ plan(V(0,3,0),V(16,80,0),true,false)
+ "#,
+    );
+}
+#[test]
+fn ramp_and_stairs_allow_walking() {
+    route_test(
+        r#"
+ local ramp=part(V(0,0,0),V(44,2,8))
+ ramp.CFrame=CFrame.Angles(0,0,math.atan(0.25))
+ local w=plan(V(-16,0,0),V(16,8,0),false,true)
+ assert(w[#w].Position.Y>7)
+ ramp:Destroy()
+ for i=0,9 do part(V(i*3,i-1,0),V(3,2,9)) end
+ plan(V(0,3,0),V(27,12,0),false,true)
+ "#,
+    );
+}
+#[test]
+fn bridge_requires_revisiting_a_cell_on_another_floor() {
+    route_test(
+        r#"
+ part(V(0,-1,0),V(64,2,12))
+ part(V(0,8.5,0),V(24,1,12))
+ local a,b=V(0,3,0),V(0,12,0)
+ plan(a,b,true,false)
+ local w=plan(b,a,true,true)
+ local outside=false
+ for _,p in w do if math.abs(p.Position.X)>12 or math.abs(p.Position.Z)>6 then outside=true end end
+ assert(outside,"drop passed through bridge")
+ part(V(22,2,0),V(12,4,12))
+ plan(a,b,false,false)
+ local steps=plan(a,b,true,true)
+ local jumped=false
+ for _,p in steps do if p.Action==Enum.PathWaypointAction.Jump then jumped=true end end
+ assert(jumped)
+ "#,
+    );
+}
+#[test]
+fn jumps_require_headroom_and_landings() {
+    route_test(
+        r#"
+ part(V(-8,-1,0),V(16,2,8))
+ part(V(8,2,0),V(16,4,8))
+ local a,b=V(-10,3,0),V(10,7,0)
+ plan(a,b,false,false)
+ plan(a,b,true,true)
+ part(V(-8,6,0),V(16,1,10))
+ plan(a,b,true,false)
+ "#,
+    );
+}
+#[test]
+fn a_gap_is_not_a_walkable_segment() {
+    route_test(
+        r#"
+ part(V(-9,-1,0),V(14,2,8))
+ part(V(9,-1,0),V(14,2,8))
+ local a,b=V(-10,3,0),V(10,3,0)
+ plan(a,b,false,false)
+ local points=plan(a,b,true,true)
+ for _,p in points do if p.Action==Enum.PathWaypointAction.Jump then return end end
+ error("gap needs a jump waypoint")
+ "#,
+    );
+}
+#[test]
+fn thin_platform_centers_are_supported_but_solid_walls_are_not() {
+    route_test(
+        r#"
+    part(V(0,-1,0),V(48,2,16))
+    part(V(12,0.75,0),V(8,1.5,8))
+    local points=plan(V(-12,3,0),V(12,0.75,0),false,true)
+    assert(math.abs(points[#points].Position.Y-4)<.05)
+    part(V(0,7,0),V(1,14,30))
+    plan(V(0,3,0),V(12,3,0),true,false)
+    plan(V(-12,3,0),V(0,3,0),true,false)
+    plan(V(-0.75,3,0),V(12,3,0),true,false)
+    plan(V(-0.75,3,0),V(-12,3,0),true,true)
+    "#,
+    )
+}
+#[test]
+fn cannot_leap_a_wide_void_or_walk_through_a_low_ceiling() {
+    route_test(
+        r#"
+    part(V(-12,-1,0),V(16,2,12))
+    part(V(12,-1,0),V(16,2,12))
+    local a,b=V(-10,3,0),V(10,3,0)
+    plan(a,b,true,false)
+    part(V(0,-1,0),V(8,2,12))
+    part(V(0,7,0),V(4,6,16))
+    plan(a,b,true,false)
+    "#,
+    )
+}
+#[test]
+fn jumping_over_a_gap_requires_clearance_above_the_route() {
+    route_test(
+        r#"
+    part(V(-9,-1,0),V(14,2,8))
+    part(V(9,-1,0),V(14,2,8))
+    local a,b=V(-10,3,0),V(10,3,0)
+    part(V(0,8,0),V(12,5,12))
+    plan(a,b,true,false)
+    "#,
+    );
+}
+#[test]
+fn humanoid_follows_jump_waypoint_to_platform() {
+    test(include_str!("../examples/jump.test.luau"));
+}

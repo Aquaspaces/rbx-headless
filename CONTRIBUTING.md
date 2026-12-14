@@ -8,7 +8,8 @@ Install stable Rust with rustfmt, a C++ toolchain and Rojo 7.7.1. From the repos
 
 ```sh
 cargo fmt --check
-cargo test --release --locked
+cargo test --release --locked --workspace
+python3 -B -m unittest discover -s tests -p "test_*.py"
 cargo run --release --locked -- --empty --clients 4 examples/multiplayer.test.luau
 ```
 
@@ -21,6 +22,7 @@ The Rust tests execute the CLI, compile a temporary place, and exchange JSON-RPC
 | Options, discovery, scheduling and timeouts | `src/main.rs`, `src/supervisor.rs` |
 | Luau VM, place loading and bindings | `src/runtime.rs` |
 | Modules, time, clients and storage | `src/server.luau`, `src/scheduler.luau`, `src/clients.luau`, `src/datastore.luau` |
+| Spatial queries, character motion and navigation | `src/physics.rs`, `src/physics.luau`, `tests/physics.rs` |
 | MCP transport, sessions and dispatch | `src/mcp.rs`, `src/mcp/session.rs`, `src/agent.luau` |
 
 ## Pull requests

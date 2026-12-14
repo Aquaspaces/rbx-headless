@@ -40,8 +40,20 @@ pub fn acquire() -> Result<File> {
 fn capture(mut pipe: impl Read) -> io::Result<String> {
     let mut buf = Vec::new();
     pipe.by_ref().take(64 * 1024).read_to_end(&mut buf)?;
-    if io::copy(&mut pipe, &mut io::sink())? > 0 {
+    let mut tail = std::collections::VecDeque::<u8>::with_capacity(16384);
+    let mut chunk = [0; 8192];
+    loop {
+        let n = pipe.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        tail.extend(&chunk[..n]);
+        tail.drain(..tail.len().saturating_sub(16384));
+    }
+    if !tail.is_empty() {
+        buf.truncate(48 * 1024);
         buf.extend_from_slice(b"\n[output truncated]\n");
+        buf.extend(tail);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }

@@ -1,0 +1,1157 @@
+return function(host, env, world, heartbeat, signal)
+	local mt = host.instanceMeta
+	local get, set = mt.__index, mt.__newindex
+	local function params()
+		return {
+			FilterDescendantsInstances = {},
+			FilterType = Enum.RaycastFilterType.Exclude,
+			RespectCanCollide = false,
+			MaxParts = 0,
+			CollisionGroup = "Default",
+		}
+	end
+	env.RaycastParams = { new = params }
+	env.OverlapParams = { new = params }
+	local signals = setmetatable({}, { __mode = "k" })
+	local function changed(obj, key)
+		local s = signals[obj]
+		if s and s[key] then
+			s[key]:fire()
+		end
+	end
+	local function event(obj, key)
+		local s = signals[obj] or {}
+		signals[obj] = s
+		if not s[key] then
+			s[key] = signal()
+		end
+		return s[key]
+	end
+	host.event = event
+	local function send(obj, key, ...)
+		local s = signals[obj]
+		if s and s[key] then
+			s[key]:fire(...)
+		end
+	end
+	local function isPart(obj)
+		return obj:IsA("BasePart")
+	end
+	local method = host.method
+	method("Instance", "GetPropertyChangedSignal", event)
+	method("Instance", "GetAttributeChangedSignal", function(o, k)
+		return event(o, "@" .. k)
+	end)
+	method("Lighting", "GetSunDirection", function(o)
+		local a = math.rad(15 * (o.ClockTime - 6))
+		local b = math.rad(o.GeographicLatitude)
+		return Vector3.new(math.cos(a), math.sin(a) * math.cos(b), math.sin(a) * math.sin(b))
+	end)
+	method("HttpService", "GenerateGUID", function(_, braces)
+		local id = string.gsub("xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx", "[xy]", function(c)
+			return string.format("%x", if c == "x" then math.random(0, 15) else math.random(8, 11))
+		end)
+		return if braces then "{" .. id .. "}" else id
+	end)
+	local function tag(_, obj, t)
+		obj:AddTag(t)
+	end
+	local function untag(_, obj, t)
+		obj:RemoveTag(t)
+	end
+	local function has(_, obj, t)
+		return obj:HasTag(t)
+	end
+	local watching = false
+	local function tagEvent(cs, name, prefix)
+		watching = true
+		return event(cs, prefix .. name)
+	end
+	method("CollectionService", "GetInstanceAddedSignal", function(cs, name)
+		return tagEvent(cs, name, "+")
+	end)
+	method("CollectionService", "GetInstanceRemovedSignal", function(cs, name)
+		return tagEvent(cs, name, "-")
+	end)
+	-- Build one tag index per DataModel on first use. Games query it on every
+	-- render step, so keep it current at ancestry and tag changes.
+	local indexes = {}
+	local function indexTag(cs, name, obj, adding)
+		local index = indexes[cs]
+		if not index then
+			return
+		end
+		local list = index[name]
+		if adding then
+			if not list then
+				list = {}
+				index[name] = list
+			end
+			if not table.find(list, obj) then
+				table.insert(list, obj)
+			end
+		elseif list then
+			local at = table.find(list, obj)
+			if at then
+				table.remove(list, at)
+			end
+		end
+	end
+	local function notifyTag(cs, obj, name, adding)
+		indexTag(cs, name, obj, adding)
+		send(cs, (if adding then "+" else "-") .. name, obj)
+	end
+	method("CollectionService", "GetTagged", function(cs, name)
+		if not indexes[cs] then
+			watching = true
+			indexes[cs] = {}
+			for _, obj in cs.Parent:GetDescendants() do
+				for _, t in get(obj, "GetTags")(obj) do
+					indexTag(cs, t, obj, true)
+				end
+			end
+		end
+		return table.clone(indexes[cs][name] or {})
+	end)
+	method("CollectionService", "GetTags", function(_, obj)
+		return obj:GetTags()
+	end)
+	local function editTag(obj, name, add)
+		if obj:HasTag(name) == add then
+			return
+		end
+		get(obj, if add then "AddTag" else "RemoveTag")(obj, name)
+		local root = obj:FindFirstAncestorOfClass("DataModel")
+		if root then
+			notifyTag(root:GetService("CollectionService"), obj, name, add)
+		end
+		if host.replicate then
+			host.replicate(obj, "#" .. name)
+		end
+	end
+	local function addTag(obj, name)
+		editTag(obj, name, true)
+	end
+	local function removeTag(obj, name)
+		editTag(obj, name, false)
+	end
+	local function tagTree(root, obj, key)
+		if not root or not watching then
+			return
+		end
+		local cs = root:GetService("CollectionService")
+		local function notify(o)
+			for _, name in get(o, "GetTags")(o) do
+				notifyTag(cs, o, name, key == "+")
+			end
+		end
+		notify(obj)
+		for _, child in obj:GetDescendants() do
+			notify(child)
+		end
+	end
+	local stats = { rays = 0, spheres = 0, hits = 0, paths = 0, routes = 0, steps = 0, parts = 0 }
+	env.headless.physics = stats
+	local active = false
+	local nextId = 0
+	local ids, parts, dirty = {}, {}, {}
+	-- Instance hashes can differ across VMs. Process edits in arrival order
+	-- so coincident hits have stable IDs independent of hash table layout.
+	local pending = {}
+	local function mark(p)
+		if not dirty[p] then
+			table.insert(pending, p)
+			dirty[p] = #pending
+		end
+	end
+	local function drop(p)
+		local id = ids[p]
+		if id then
+			host.remove(id)
+			ids[p], parts[id] = nil, nil
+			stats.parts -= 1
+		end
+		dirty[p] = nil
+	end
+	local function shape(p)
+		return if p.ClassName == "Part" then p.Shape.Name else p.ClassName
+	end
+	local function update(p)
+		if p.ClassName ~= "Terrain" and p.Parent and p:IsDescendantOf(world) and (p.CanQuery or p.CanCollide) then
+			local id = ids[p]
+			if not id then
+				nextId += 1
+				id = nextId
+				ids[p], parts[id] = id, p
+				stats.parts += 1
+			end
+			host.upsert(id, p.CFrame, p.Size, shape(p), p.CanCollide)
+		else
+			drop(p)
+		end
+	end
+	local terrainParts = {}
+	local function terrainShape(terrain, cf, size, kind, mat)
+		assert(terrain.Parent == world, "Terrain edits require the server")
+		if mat == Enum.Material.Air then
+			host.limit("terrainEraseWholePrimitive")
+			for _, id in host.overlap(cf, size, kind) do
+				if terrainParts[id] then
+					terrainParts[id] = nil
+					host.remove(id)
+					parts[id] = nil
+					stats.parts -= 1
+				end
+			end
+			return
+		end
+		host.limit("terrainPrimitive")
+		nextId += 1
+		local id = nextId
+		terrainParts[id] = mat
+		parts[id] = terrain
+		host.upsert(id, cf, size, kind, mat ~= Enum.Material.Water)
+		stats.parts += 1
+		return id
+	end
+	local clearGrid, ensureGrid = host.voxels(host, world, terrainShape, function(id)
+		if terrainParts[id] then
+			host.remove(id)
+			terrainParts[id], parts[id] = nil, nil
+			stats.parts -= 1
+		end
+	end)
+	method("Terrain", "FillBall", function(t, pos, r, mat)
+		terrainShape(t, CFrame.new(pos), Vector3.one * (2 * r), "Ball", mat)
+	end)
+	method("Terrain", "FillBlock", function(t, cf, size, mat)
+		terrainShape(t, cf, size, "Block", mat)
+	end)
+	method("Terrain", "FillCylinder", function(t, cf, h, r, mat)
+		terrainShape(t, cf * CFrame.Angles(0, 0, math.pi / 2), Vector3.new(h, 2 * r, 2 * r), "Cylinder", mat)
+	end)
+	method("Terrain", "Clear", function(t)
+		assert(t.Parent == world, "Terrain edits require the server")
+		for id in terrainParts do
+			host.remove(id)
+			parts[id] = nil
+			stats.parts -= 1
+		end
+		table.clear(terrainParts)
+		clearGrid()
+	end)
+	local function flush()
+		if not active then
+			active = true
+			for _, p in world:GetDescendants() do
+				if isPart(p) and p.ClassName ~= "Terrain" and (p.CanQuery or p.CanCollide) then
+					update(p)
+				end
+			end
+		end
+		for i, p in pending do
+			if dirty[p] == i then
+				update(p)
+			end
+		end
+		table.clear(pending)
+		table.clear(dirty)
+	end
+	-- Only pay for contact tracking when a game subscribes. Contacts are
+	-- sampled each frame, so a fast object may cross a thin trigger in one tick.
+	local contacts = {}
+	local connection
+	local function sampleContacts()
+		flush()
+		for obj, previous in contacts do
+			local events = signals[obj]
+			if
+				not events
+				or not (
+					(events.Touched and events.Touched:active()) or (events.TouchEnded and events.TouchEnded:active())
+				)
+			then
+				contacts[obj] = nil
+				continue
+			end
+			local current = {}
+			if obj.Parent and obj:IsDescendantOf(world) and obj.CanTouch then
+				local keys = host.overlap(obj.CFrame, obj.Size + Vector3.one * 0.01, shape(obj))
+				for _, id in keys do
+					local other = parts[id]
+					if
+						other
+						and other ~= obj
+						and not terrainParts[id]
+						and other.CanTouch
+						and not (obj.Anchored and other.Anchored)
+						and host.collidable(obj.CollisionGroup, other.CollisionGroup)
+					then
+						current[other] = true
+					end
+				end
+			end
+			contacts[obj] = current
+			for other in current do
+				if not previous[other] then
+					send(obj, "Touched", other)
+				end
+			end
+			for other in previous do
+				if not current[other] then
+					send(obj, "TouchEnded", other)
+				end
+			end
+		end
+		if not next(contacts) then
+			connection:Disconnect()
+			connection = nil
+		end
+	end
+	for _, key in { "Touched", "TouchEnded" } do
+		host.property("BasePart", key, function(obj)
+			local e = event(obj, key)
+			if not contacts[obj] then
+				contacts[obj] = {}
+			end
+			if not connection then
+				connection = heartbeat:Connect(sampleContacts)
+			end
+			return e
+		end)
+	end
+	local function match(p, params)
+		if not p or not p.Parent then
+			return false
+		end
+		if params and not host.collidable(params.CollisionGroup or "Default", p.CollisionGroup) then
+			return false
+		end
+		if params and params.RespectCanCollide then
+			if not p.CanCollide then
+				return false
+			end
+		elseif not p.CanQuery then
+			return false
+		end
+		if not params then
+			return true
+		end
+		local include = params.FilterType == Enum.RaycastFilterType.Include
+		for _, filter in params.FilterDescendantsInstances or {} do
+			if p == filter or p:IsDescendantOf(filter) then
+				return include
+			end
+		end
+		return not include
+	end
+	local function visible(ws, part)
+		if ws == world then
+			return part
+		end
+		return host.replica(ws, part)
+	end
+	local function cast(ws, p, r, d, params)
+		flush()
+		ensureGrid(p, p + d, r + 0.01)
+		local hits = host.cast(p, d, r)
+		for i = 1, #hits, 3 do
+			local part = visible(ws, parts[hits[i]])
+			if
+				match(part, params)
+				and not (params and params.IgnoreWater and terrainParts[hits[i]] == Enum.Material.Water)
+			then
+				stats.hits += 1
+				local t, n = hits[i + 1], hits[i + 2]
+				return {
+					Instance = part,
+					Normal = n,
+					Distance = d.Magnitude * t,
+					Position = p + d * t - n * r,
+					Material = terrainParts[hits[i]] or part.Material,
+				}
+			end
+		end
+	end
+	method("Workspace", "Raycast", function(ws, p, d, params)
+		stats.rays += 1
+		return cast(ws, p, 0, d, params)
+	end)
+	method("Workspace", "Spherecast", function(ws, p, r, d, params)
+		assert(r > 0, "Expected positive radius")
+		stats.spheres += 1
+		return cast(ws, p, r, d, params)
+	end)
+	local function overlap(ws, cf, size, kind, params, ignore)
+		flush()
+		ensureGrid(cf.Position, cf.Position, size.Magnitude / 2)
+		local out = {}
+		for _, i in host.overlap(cf, size, kind) do
+			local p = visible(ws, parts[i])
+			if p ~= ignore and not terrainParts[i] and match(p, params) then
+				table.insert(out, p)
+				if params and #out == params.MaxParts then
+					break
+				end
+			end
+		end
+		return out
+	end
+	method("Workspace", "GetPartBoundsInBox", function(ws, cf, size, params)
+		return overlap(ws, cf, size, "Block", params)
+	end)
+	method("Workspace", "GetPartBoundsInRadius", function(ws, pos, r, params)
+		return overlap(ws, CFrame.new(pos), Vector3.one * (2 * r), "Ball", params)
+	end)
+	method("Workspace", "GetPartsInPart", function(ws, p, params)
+		return overlap(ws, p.CFrame, p.Size, shape(p), params, p)
+	end)
+	-- A Heartbeat listener can still hold a part after another listener removes it.
+	-- Retain the last transform on that handle, but never reinsert it in the index.
+	local removed = setmetatable({}, { __mode = "k" })
+	local function retire(o)
+		if isPart(o) then
+			removed[o] = { CFrame = o.CFrame, Size = o.Size }
+		elseif o:IsA("Model") then
+			removed[o] = { WorldPivot = o:GetPivot() }
+		else
+			removed[o] = {}
+		end
+		signals[o] = nil
+		drop(o)
+	end
+	local function destroy(o)
+		if removed[o] then
+			return
+		end
+		send(o, "Destroying")
+		if o.Parent then
+			o.Parent = nil
+		end
+		for _, p in o:GetDescendants() do
+			send(p, "Destroying")
+			retire(p)
+		end
+		retire(o)
+		get(o, "Destroy")(o)
+	end
+	local function clear(o)
+		for _, child in o:GetChildren() do
+			destroy(child)
+		end
+	end
+	local function attr(o, k, v)
+		local old = o:GetAttribute(k)
+		get(o, "SetAttribute")(o, k, v)
+		if old ~= v then
+			changed(o, "@" .. k)
+			send(o, "AttributeChanged", k)
+			if host.replicate then
+				host.replicate(o, "@" .. k)
+			end
+		end
+	end
+	local listening = false
+	host.property("Instance", "ChildAdded", function(o)
+		return event(o, "ChildAdded")
+	end)
+	host.property("Instance", "DescendantAdded", function(o)
+		listening = true
+		return event(o, "DescendantAdded")
+	end)
+	local function reparent(o, v)
+		if v and signals[v] and signals[v].ChildAdded then
+			signals[v].ChildAdded:fire(o)
+		end
+		if active then
+			if isPart(o) then
+				mark(o)
+			end
+			for _, p in o:GetDescendants() do
+				if isPart(p) then
+					mark(p)
+				end
+			end
+		end
+		if v and listening then
+			local node = v
+			while node do
+				local s = signals[node]
+				if s and s.DescendantAdded then
+					s.DescendantAdded:fire(o)
+					for _, p in o:GetDescendants() do
+						s.DescendantAdded:fire(p)
+					end
+				end
+				node = node.Parent
+			end
+		end
+	end
+	local function readExtra(obj, k) end
+	local function writeExtra(obj, k, v) end
+	local tracked = { CFrame = true, Size = true, Shape = true, CanCollide = true, CanQuery = true }
+	mt.__index = function(obj, k)
+		if k == "ClockTime" and obj.ClassName == "Lighting" then
+			local ok, value = pcall(get, obj, k)
+			if ok then
+				return value
+			end
+			local h, m, s = string.match(obj.TimeOfDay, "(%d+):(%d+):(%d+)")
+			return if h then tonumber(h) + tonumber(m) / 60 + tonumber(s) / 3600 else 14
+		end
+		if k == "Terrain" and obj.ClassName ~= "Workspace" then
+			local child = obj:FindFirstChild(k)
+			if child then
+				return child
+			end
+		end
+		if k == "Enabled" and obj:IsA("BaseScript") then
+			return not obj.Disabled
+		end
+		local old = removed[obj]
+		if old then
+			if k == "Parent" then
+				return nil
+			end
+			if old.WorldPivot and k == "GetPivot" then
+				return function()
+					return old.WorldPivot
+				end
+			end
+			if old.WorldPivot and k == "PivotTo" then
+				return function(_, cf)
+					old.WorldPivot = cf
+				end
+			end
+			if k == "Destroy" then
+				return destroy
+			end
+			if k == "Position" and old.CFrame then
+				return old.CFrame.Position
+			end
+			if old[k] ~= nil then
+				return old[k]
+			end
+		end
+		if (k == "AddTag" or k == "RemoveTag" or k == "HasTag") and obj.ClassName == "CollectionService" then
+			return if k == "AddTag" then tag elseif k == "HasTag" then has else untag
+		end
+		if k == "AddTag" then
+			return addTag
+		end
+		if k == "RemoveTag" then
+			return removeTag
+		end
+		if k == "Position" and isPart(obj) then
+			return get(obj, "CFrame").Position
+		end
+		if k == "Destroy" then
+			return destroy
+		end
+		if k == "ClearAllChildren" then
+			return clear
+		end
+		if k == "SetAttribute" then
+			return attr
+		end
+		local extra = readExtra(obj, k)
+		if extra ~= nil then
+			return extra
+		end
+		if host.default then
+			local default = host.default(obj, k)
+			if default ~= nil then
+				return default
+			end
+		end
+		return get(obj, k)
+	end
+	mt.__newindex = function(obj, k, v)
+		local old = removed[obj]
+		if old then
+			if k == "Parent" then
+				error("Parent of a destroyed instance is locked", 2)
+			end
+			if k == "Position" and old.CFrame then
+				old.CFrame = CFrame.new(v) * old.CFrame.Rotation
+				return
+			end
+			if old[k] ~= nil then
+				old[k] = v
+				return
+			end
+		end
+		if k == "Enabled" and obj:IsA("BaseScript") then
+			obj.Disabled = not v
+			return
+		end
+		if host.deviceWrite and host.deviceWrite(obj, k, v) then
+			changed(obj, k)
+			return
+		end
+		if writeExtra(obj, k, v) then
+			return
+		end
+		if k == "Position" and isPart(obj) then
+			k = "CFrame"
+			v = CFrame.new(v) * get(obj, "CFrame").Rotation
+		end
+		local oldParent, before
+		if k == "Parent" then
+			if watching then
+				before = obj:FindFirstAncestorOfClass("DataModel")
+			end
+			oldParent = obj.Parent
+			if oldParent == v then
+				return
+			end
+			local ancestor = oldParent
+			while ancestor do
+				send(ancestor, "DescendantRemoving", obj)
+				ancestor = ancestor.Parent
+			end
+		end
+		set(obj, k, v)
+		if host.replicate then
+			host.replicate(obj, k)
+		end
+		if k == "Parent" then
+			if watching then
+				local after = obj:FindFirstAncestorOfClass("DataModel")
+				if before ~= after then
+					tagTree(before, obj, "-")
+					tagTree(after, obj, "+")
+				end
+			end
+			if oldParent then
+				send(oldParent, "ChildRemoved", obj)
+			end
+			send(obj, "AncestryChanged", obj, v)
+			reparent(obj, v)
+		elseif active and tracked[k] and isPart(obj) then
+			mark(obj)
+		end
+		if k == "CFrame" then
+			changed(obj, "Position")
+		end
+		changed(obj, k)
+		if signals[obj] and signals[obj].Changed then
+			if obj:IsA("ValueBase") then
+				if k == "Value" then
+					send(obj, "Changed", v)
+				end
+			else
+				send(obj, "Changed", k)
+			end
+		end
+	end
+	method("PathfindingService", "CreatePath", function(_, o)
+		o = o or {}
+		local path = { Status = Enum.PathStatus.NoPath }
+		local waypoints = {}
+		function path:ComputeAsync(a, b)
+			flush()
+			ensureGrid(a, b, 64)
+			stats.paths += 1
+			waypoints =
+				host.path(a, b, o.AgentRadius or 2, o.AgentHeight or 5, o.AgentCanJump ~= false, o.WaypointSpacing or 4)
+			self.Status = if #waypoints > 0 then Enum.PathStatus.Success else Enum.PathStatus.NoPath
+			if #waypoints > 0 then
+				stats.routes += 1
+			end
+			for _, pt in waypoints do
+				pt.Action = if pt.jump then Enum.PathWaypointAction.Jump else Enum.PathWaypointAction.Walk
+				pt.Label = ""
+			end
+		end
+		function path:GetWaypoints()
+			return table.clone(waypoints)
+		end
+		return path
+	end)
+	local headless = env.headless
+	-- Local test transport only. A missing fixture must never contact the network.
+	local function request(verb, url, body)
+		if not headless.http then
+			host.limit("missingHttpFixture")
+		end
+		assert(headless.http, "No headless.http fixture for " .. verb)
+		return headless.http(verb, url, body)
+	end
+	method("HttpService", "GetAsync", function(_, url)
+		return request("GET", url)
+	end)
+	method("HttpService", "PostAsync", function(_, url, body)
+		return request("POST", url, body)
+	end)
+	method("Debris", "AddItem", function(_, o, delay)
+		env.task.delay(delay or 10, function()
+			if o.Parent then
+				o:Destroy()
+			end
+		end)
+	end)
+	local function weak()
+		return setmetatable({}, { __mode = "k" })
+	end
+	local scales, vel, rigs, owners = weak(), weak(), {}, weak()
+	local V = Vector3.new
+	local zero = Vector3.zero
+	local up = Vector3.yAxis
+	local flat = V(1, 0, 1)
+	local function pivot(model)
+		local root = model.PrimaryPart
+			or model:FindFirstChild("HumanoidRootPart")
+			or model:FindFirstChildWhichIsA("BasePart", true)
+		return if root then root.CFrame else CFrame.identity
+	end
+	method("Model", "GetPivot", pivot)
+	method("Model", "PivotTo", function(model, cf)
+		local transform = cf * pivot(model):Inverse()
+		for _, part in model:GetDescendants() do
+			if isPart(part) then
+				part.CFrame = transform * part.CFrame
+			end
+		end
+	end)
+	method("Model", "GetScale", function(m)
+		return scales[m] or 1
+	end)
+	method("Model", "ScaleTo", function(m, s)
+		assert(s > 0 and s < math.huge)
+		local ratio = s / (scales[m] or 1)
+		local center = pivot(m).Position
+		for _, p in m:GetDescendants() do
+			if isPart(p) then
+				p.Size *= ratio
+				p.Position = center + (p.Position - center) * ratio
+			end
+		end
+		scales[m] = s
+	end)
+	method("BasePart", "SetNetworkOwner", function(o, owner)
+		owners[o] = owner
+	end)
+	method("BasePart", "GetNetworkOwner", function(o)
+		return owners[o]
+	end)
+	for _, name in { "Died", "Running", "FreeFalling", "Jumping", "MoveToFinished", "StateChanged" } do
+		host.property("Humanoid", name, function(o)
+			return event(o, name)
+		end)
+	end
+	method("Animator", "LoadAnimation", function(_, animation)
+		local t = { IsPlaying = false, Animation = animation }
+		function t:Play()
+			self.IsPlaying = true
+		end
+		function t:Stop()
+			self.IsPlaying = false
+		end
+		return t
+	end)
+	local function state(h, s)
+		local r = rigs[h]
+		if r and r.state ~= s then
+			local prev = r.state
+			r.state = s
+			h.StateChanged:fire(prev, s)
+			if s == Enum.HumanoidStateType.Freefall then
+				h.FreeFalling:fire(true)
+			elseif prev == Enum.HumanoidStateType.Freefall then
+				h.FreeFalling:fire(false)
+			end
+		end
+	end
+	local function step(h, r, dt)
+		local root = r.root
+		if not h.Parent or not root.Parent then
+			rigs[h] = nil
+			return
+		end
+		if root.Anchored or h.Health <= 0 or not root:IsDescendantOf(world) then
+			return
+		end
+		local p = root.Position
+		local v = vel[root] or zero
+		if r.goal then
+			local delta = (r.goal - p) * flat
+			if delta.Magnitude < 0.75 or env.time() - r.sent > 8 then
+				r.goal = nil
+				r.dir = zero
+				h.MoveToFinished:fire(delta.Magnitude < 0.75)
+			else
+				r.dir = delta.Unit
+			end
+		end
+		local lateral = (v * flat):Lerp(r.dir * h.WalkSpeed, math.min(1, dt * 12))
+		local y = v.Y
+		if h.Jump and r.floor ~= Enum.Material.Air then
+			y = h.JumpPower
+			h.Jumping:fire(true)
+		end
+		h.Jump = false
+		ensureGrid(p, p + lateral * dt, 4 * (scales[h.Parent] or 1))
+		local q, speed, floor = host.step(p, lateral + up * (y - world.Gravity * dt), dt, scales[h.Parent] or 1)
+		stats.steps += 1
+		vel[root] = speed
+		r.floor = if parts[floor] then parts[floor].Material else Enum.Material.Air
+		state(h, if floor == 0 then Enum.HumanoidStateType.Freefall else Enum.HumanoidStateType.Running)
+		local speedXZ = (speed * flat).Magnitude
+		if math.abs(speedXZ - r.speed) > 0.1 then
+			h.Running:fire(speedXZ)
+			r.speed = speedXZ
+		end
+		local cf = if r.dir.Magnitude > 0.01 and h.AutoRotate
+			then CFrame.lookAt(q, q + r.dir)
+			else CFrame.new(q) * root.CFrame.Rotation
+		local move = cf * root.CFrame:Inverse()
+		for _, part in r.body do
+			if part ~= root and part.Parent then
+				part.CFrame = move * part.CFrame
+			end
+		end
+		root.CFrame = cf
+		if q.Y < world.FallenPartsDestroyHeight then
+			h.Health = 0
+		end
+	end
+	local driver
+	local humans = {}
+	local function register(h, root, body)
+		local r = {
+			root = root,
+			body = body,
+			dir = zero,
+			floor = Enum.Material.Air,
+			state = Enum.HumanoidStateType.Running,
+			speed = 0,
+		}
+		if not rigs[h] then
+			table.insert(humans, h)
+		end
+		rigs[h] = r
+		if not driver then
+			driver = heartbeat:Connect(function(dt)
+				flush()
+				-- Step each active rig in registration order. Defer newly
+				-- registered characters to the next frame.
+				for i = 1, #humans do
+					local human = humans[i]
+					local rig = rigs[human]
+					if rig then
+						step(human, rig, dt)
+					end
+				end
+				for i = #humans, 1, -1 do
+					if not rigs[humans[i]] then
+						table.remove(humans, i)
+					end
+				end
+				if not next(rigs) then
+					driver:Disconnect()
+					driver = nil
+				end
+			end)
+		end
+		return r
+	end
+	local function rig(h)
+		if rigs[h] then
+			return rigs[h]
+		end
+		local root = assert(h.Parent:FindFirstChild("HumanoidRootPart"), "Missing HumanoidRootPart")
+		return register(h, root, { root })
+	end
+	method("Humanoid", "MoveTo", function(h, target)
+		local r = rig(h)
+		r.goal = target
+		r.sent = env.time()
+	end)
+	method("Humanoid", "Move", function(h, dir)
+		local r = rig(h)
+		r.goal = nil
+		r.dir = if dir.Magnitude > 1 then dir.Unit else dir
+	end)
+	method("Humanoid", "GetState", function(h)
+		return rig(h).state
+	end)
+	method("Humanoid", "ChangeState", state)
+	method("Humanoid", "TakeDamage", function(h, n)
+		h.Health = math.max(0, h.Health - n)
+	end)
+	local function makeAvatar(_, desc, kind)
+		assert(kind == Enum.HumanoidRigType.R15, "Headless avatar creation currently supports R15")
+		for _, key in { "HeadColor", "TorsoColor", "LeftArmColor", "RightArmColor", "LeftLegColor", "RightLegColor" } do
+			if not pcall(get, desc, key) then
+				desc[key] = Color3.fromRGB(163, 162, 165)
+			end
+		end
+		local m = Instance.new("Model")
+		local h = Instance.new("Humanoid")
+		h.Parent = m
+		h.Jump = false
+		h.WalkSpeed = 16
+		h.MaxHealth = 100
+		h.Health = 100
+		h.JumpPower = 50
+		h.AutoRotate = true
+		local body = {}
+		local function limb(name, size, pos, color)
+			local part = Instance.new("Part")
+			part.Name = name
+			part.Size = size
+			part.CFrame = CFrame.new(pos)
+			part.CanCollide = false
+			part.CanQuery = true
+			part.Parent = m
+			if color then
+				part.Color = color
+			end
+			table.insert(body, part)
+			return part
+		end
+		local root = limb("HumanoidRootPart", V(2, 2, 1), zero)
+		root.Transparency = 1
+		m.PrimaryPart = root
+		limb("Head", V(1.4, 1.3, 1.3), V(0, 1.65, 0), desc.HeadColor)
+		limb("UpperTorso", V(2, 1.25, 1), V(0, 0.4, 0), desc.TorsoColor)
+		limb("LowerTorso", V(2, 0.8, 1), V(0, -0.625, 0), desc.TorsoColor)
+		for _, side in { "Left", "Right" } do
+			local x = if side == "Left" then -1 else 1
+			local arm = desc[side .. "ArmColor"]
+			local leg = desc[side .. "LegColor"]
+			limb(side .. "UpperArm", V(0.85, 1, 1), V(x * 1.45, 0.55, 0), arm)
+			limb(side .. "LowerArm", V(0.85, 0.85, 1), V(x * 1.45, -0.37, 0), arm)
+			limb(side .. "Hand", V(0.85, 0.4, 1), V(x * 1.45, -1, 0), arm)
+			limb(side .. "UpperLeg", V(0.95, 0.9, 1), V(x * 0.5, -1.45, 0), leg)
+			limb(side .. "LowerLeg", V(0.95, 0.8, 1), V(x * 0.5, -2.3, 0), leg)
+			limb(side .. "Foot", V(0.95, 0.3, 1.25), V(x * 0.5, -2.85, -0.12), leg)
+		end
+		register(h, root, body)
+		return m
+	end
+	method("Players", "CreateHumanoidModelFromDescription", makeAvatar)
+	method("Players", "CreateHumanoidModelFromDescriptionAsync", makeAvatar)
+	readExtra = function(o, k)
+		if k == "AssemblyLinearVelocity" and isPart(o) then
+			return vel[o] or zero
+		end
+		if (k == "Health" or k == "Jump" or k == "WalkSpeed" or k == "JumpPower") and o.ClassName == "Humanoid" then
+			local ok, v = pcall(get, o, k)
+			if ok then
+				return v
+			end
+			return if k == "Health" then 100 elseif k == "Jump" then false elseif k == "WalkSpeed" then 16 else 50
+		end
+		if k == "Sit" and o.ClassName == "Humanoid" then
+			local ok, v = pcall(get, o, k)
+			return ok and v or false
+		end
+		if
+			(k == "MoveDirection" or k == "FloorMaterial")
+			and o.ClassName == "Humanoid"
+			and not rigs[o]
+			and host.original
+		then
+			local original = host.original(o)
+			if original then
+				return original[k]
+			end
+		end
+		if k == "MoveDirection" and rigs[o] then
+			return rigs[o].dir
+		end
+		if k == "FloorMaterial" and rigs[o] then
+			return rigs[o].floor
+		end
+		if k == "RootPart" and rigs[o] then
+			return rigs[o].root
+		end
+	end
+	writeExtra = function(o, k, v)
+		if k == "AssemblyLinearVelocity" and isPart(o) then
+			vel[o] = v
+			return true
+		end
+		if k == "Health" and o.ClassName == "Humanoid" then
+			local ok, old = pcall(get, o, k)
+			if not ok then
+				old = 100
+			end
+			set(o, k, math.clamp(v, 0, o.MaxHealth))
+			if host.replicate then
+				host.replicate(o, k)
+			end
+			if old ~= o.Health then
+				send(o, "HealthChanged", o.Health)
+			end
+			if old > 0 and v <= 0 then
+				state(o, Enum.HumanoidStateType.Dead)
+				o.Died:fire()
+			end
+			changed(o, k)
+			return true
+		end
+	end
+	env.TweenInfo = {
+		new = function(t, style, direction, rep, reverse, delay)
+			assert((not rep or rep == 0) and not reverse, "Repeating tweens are unsupported")
+			return {
+				Time = t or 1,
+				EasingStyle = style or Enum.EasingStyle.Quad,
+				EasingDirection = direction or Enum.EasingDirection.Out,
+				DelayTime = delay or 0,
+			}
+		end,
+	}
+	local function ease(t, style)
+		if style == Enum.EasingStyle.Sine then
+			return 1 - math.cos(t * math.pi / 2)
+		end
+		if style == Enum.EasingStyle.Cubic then
+			return t ^ 3
+		end
+		if style == Enum.EasingStyle.Quart then
+			return t ^ 4
+		end
+		if style == Enum.EasingStyle.Quint then
+			return t ^ 5
+		end
+		if style == Enum.EasingStyle.Circular then
+			return 1 - math.sqrt(1 - t * t)
+		end
+		if style == Enum.EasingStyle.Exponential then
+			return if t == 0 then 0 else 2 ^ (10 * t - 10)
+		end
+		if style == Enum.EasingStyle.Back then
+			return t * t * (2.70158 * t - 1.70158)
+		end
+		if style == Enum.EasingStyle.Quad then
+			return t * t
+		end
+		if style == Enum.EasingStyle.Linear then
+			return t
+		end
+		error("Unsupported easing style " .. tostring(style))
+	end
+	method("TweenService", "Create", function(_, obj, info, goals)
+		local conn
+		local tween = { Completed = signal() }
+		function tween:Cancel()
+			if conn then
+				conn:Disconnect()
+				conn = nil
+				self.Completed:fire(Enum.PlaybackState.Cancelled)
+			end
+		end
+		function tween:Play()
+			self:Cancel()
+			local initial = {}
+			for k in goals do
+				initial[k] = obj[k]
+			end
+			local elapsed = -info.DelayTime
+			conn = heartbeat:Connect(function(dt)
+				if not obj.Parent then
+					self:Cancel()
+					return
+				end
+				elapsed += dt
+				if elapsed < 0 then
+					return
+				end
+				local t = if info.Time <= 0 then 1 else math.min(1, elapsed / info.Time)
+				local style = info.EasingStyle
+				local alpha
+				if info.EasingDirection == Enum.EasingDirection.In then
+					alpha = ease(t, style)
+				elseif info.EasingDirection == Enum.EasingDirection.Out then
+					alpha = 1 - ease(1 - t, style)
+				else
+					alpha = if t < 0.5 then 0.5 * ease(t * 2, style) else 1 - 0.5 * ease(2 - 2 * t, style)
+				end
+				for k, goal in goals do
+					local a = initial[k]
+					obj[k] = if t >= 1
+						then goal
+						elseif type(a) == "number" then a + (goal - a) * alpha
+						else a:Lerp(goal, alpha)
+				end
+				if t >= 1 then
+					conn:Disconnect()
+					conn = nil
+					self.Completed:fire(Enum.PlaybackState.Completed)
+				end
+			end)
+		end
+		return tween
+	end)
+
+	headless.analytics = {}
+	for _, name in { "LogCustomEvent", "LogFunnelStepEvent", "LogEconomyEvent", "LogOnboardingFunnelStepEvent" } do
+		method("AnalyticsService", name, function(_, player, ...)
+			table.insert(headless.analytics, { method = name, userId = player.UserId, args = table.pack(...) })
+		end)
+	end
+	for _, key in { "CharacterAdded", "CharacterRemoving", "CharacterAppearanceLoaded" } do
+		host.property("Player", key, function(o)
+			return event(o, key)
+		end)
+	end
+	local function load(player, description)
+		local old = player.Character
+		if old then
+			player.CharacterRemoving:fire(old)
+			old:Destroy()
+		end
+		local model = makeAvatar(nil, description or Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+		model.Name = player.Name
+		if host.playing then
+			local folder = game:GetService("StarterPlayer"):FindFirstChild("StarterCharacterScripts")
+			if folder then
+				for _, obj in folder:GetChildren() do
+					obj:Clone().Parent = model
+				end
+			end
+			Instance.new("Animator").Parent = model.Humanoid
+			model.Humanoid.Died:Once(function()
+				local ps = game:GetService("Players")
+				if ps.CharacterAutoLoads then
+					env.task.delay(ps.RespawnTime, function()
+						if player.Parent == ps and player.Character == model and ps.CharacterAutoLoads then
+							player:LoadCharacter()
+						end
+					end)
+				end
+			end)
+		end
+		model.Parent = world
+		local spawn = player.RespawnLocation or world:FindFirstChildWhichIsA("SpawnLocation", true)
+		model:PivotTo(if spawn then spawn.CFrame * CFrame.new(0, spawn.Size.Y / 2 + 3, 0) else CFrame.new(0, 5, 0))
+		player.Character = model
+		player.CharacterAdded:fire(model)
+		player.CharacterAppearanceLoaded:fire(model)
+	end
+	method("Player", "LoadCharacter", function(player)
+		load(player)
+	end)
+	method("Player", "LoadCharacterAsync", function(player)
+		load(player)
+	end)
+	method("Player", "LoadCharacterWithHumanoidDescription", load)
+	method("Player", "GetNetworkPing", function(player)
+		return (headless.ping or {})[player.UserId] or 0
+	end)
+	method("Player", "GetJoinData", function(player)
+		return table.clone((headless.joinData or {})[player.UserId] or {})
+	end)
+	method("Players", "GetPlayerFromCharacter", function(players, m)
+		for _, player in players:GetPlayers() do
+			if player.Character == m then
+				return player
+			end
+		end
+		return nil
+	end)
+end

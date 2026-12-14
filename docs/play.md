@@ -1,0 +1,68 @@
+# Test a saved game
+
+## First run
+
+Use a local copy of a game you trust. In Studio, save the place as a local .rbxl or .rbxlx file. Unsaved edits and published-only changes are outside the snapshot. No plugin, Studio session, account or display is required to test that file. If you already have a Rojo checkout, use the project directory and put Rojo on PATH.
+
+```sh
+rbx-headless --play "My Game.rbxl" --players 2 --json
+```
+
+From the game directory, `rbx-headless --play --players 2 --json` selects default.project.json or, in its absence, one .project.json, .rbxl or .rbxlx file. An ambiguous directory exits with a list of candidates. Use `-p` with a specific file or directory. A saved place can be tested without Rojo. The runner makes no changes to the place. A new command reloads the snapshot.
+
+The smoke test starts enabled server scripts, joins players, spawns characters when CharacterAutoLoads is enabled, and starts client scripts in separate player environments. It runs ten virtual seconds by default. Play and MCP allow 120 wall seconds per worker action. Use `--duration` and `--timeout` to adjust those clocks independently. With a test file or -e the test determines duration, plus any explicit extra seconds.
+
+## What did the agent actually test?
+
+Check the process exit code and results for every seed. Exit 0 means the scenario completed, 1 means a test failed, and 2 indicates setup or usage errors. Each completed Play result includes a simulation summary. A worker killed on timeout may only have a log.
+
+| Field | What to check |
+| --- | --- |
+| scripts, clientScripts | Did the intended entry points run for each player? Client script names include the user ID. |
+| players, messages, time | Did users remain connected and did the server send the expected events? |
+| warnings, waiting | Review warnings and unresolved WaitForChild calls. |
+| limits, missingAssets | Review approximations and offline calls, including requested asset IDs. |
+| physics | Check that required queries, navigation and movement occurred. |
+
+Use `--strict` to fail on warnings, recorded compatibility limits or unresolved child waits. Use `--fail-on-warn` for warnings alone. Strict mode only covers detected cases. A script can catch an error or use an unmodeled feature. Write assertions for the game behavior you care about.
+
+## Reproduce a failure
+
+From this repository, run the example in [examples/play](../examples/play). The included client sends a request on join, checks the reply and watches a delayed score update. The test also respawns one player and verifies that the character script ran a second time.
+
+```sh
+rbx-headless --play -p examples/play --players 3 --strict --seed 23 --repeat 8 --jobs 4 --json examples/play/round.test.luau
+rbx-headless --play -p examples/play --players 3 --strict --seed 23 examples/play/round.test.luau
+```
+
+For an existing project, begin with an assertion specific to its startup. This example assumes the game creates a leaderstats folder for each player.
+
+```luau
+for _, player in game:GetService("Players"):GetPlayers() do
+    assert(player:WaitForChild("leaderstats", 5), player.Name .. " did not get leaderstats")
+end
+```
+
+Save the test outside the synced game tree, for example in tests/headless/join.test.luau. Run `rbx-headless --play -p . --players 4 --json tests/headless/join.test.luau`. Do not run headless tests on an untrusted place.
+
+## Diagnose timing and client input
+
+Play records unresolved child requests in `waiting`. A WaitForChild without an explicit timeout can resolve as the server finishes loading. Play fails on a pending untimed request after 30 virtual seconds, or at the end of a CLI run if it has been pending for at least five seconds. Strict mode rejects every pending child request. Increase duration for intentionally slow startup.
+
+Use `--warmup 1` to advance the virtual clock one second before startup. Its default is zero. This tests scripts that compare os.clock() with an absolute threshold before initializing state. Report both results if changing the starting time affects the test. The returned time includes warmup. For MCP, advance time before calling play_session.
+
+If the project supplies no PlayerModule, a small local adapter supports GetControls, Enable, Disable and GetMoveVector for WASD. Access is recorded under keyboardControls. Context actions are evaluated by priority. Set headless.products by product ID and headless.soundLengths by sound ID to provide offline data. No item is purchased or audio played.
+
+## Local dependencies
+
+- Use `--assets models` to supply local InsertService models named by asset ID, for example models/42.rbxm or models/42.rbxmx. Only direct numeric filenames are loaded. Missing assets raise an error and record the ID even if game code catches it. No downloads occur. MCP snapshots the models at session creation.
+- For custom fixtures, run a test with `--players 0` and a project, without `--play`. Set headless.http, headless.joinData, headless.assets or headless.policies in the test before calling `headless.play(2, false)`. Policies are keyed by user ID. Asset fixtures are cloneable containers keyed by asset ID. See [simulation](simulation.md).
+- To isolate a client failure, add `--server-only` to Play. The server still receives new players and characters. Use zero players for bot-only scripts. Report the narrower test scope.
+- For large maps lower the job count before raising `--heap-mib`. The default is 256 MiB of Luau heap per worker. Engine data and spatial indexes use separate native memory.
+- In an interactive session use [the MCP guide](mcp.md). `headless.key(player, Enum.KeyCode.E, true)` sends a synthetic key down and false releases it. `headless.prompt(player, prompt)` checks distance and fires a local interaction. These helpers do not drive the desktop.
+
+## Compatibility boundary
+
+Server scripts run before the first player joins. Play supports enabled server scripts in Workspace and ServerScriptService, explicit server RunContext in ReplicatedStorage, and client entry points in ReplicatedFirst, PlayerScripts, PlayerGui, Backpack, the local character and common client RunContext locations. StarterPlayerScripts, StarterCharacterScripts, StarterGui and StarterPack supply initial copies. Default Roblox CoreScripts are absent. Respawns rebuild the character, without fully resetting inventory or GUI. Some runtime insertions and event ordering differ. Supported server writes normally reach clients on the next heartbeat. Explicit sync remains available.
+
+The physics model samples touch transitions between queryable parts. It approximates masses, layout, animation, terrain, render events and camera input. It does not solve vehicle assemblies, evaluate CSG, render native graphics, stream maps, simulate live network timing, fetch cloud data, or contact commerce and teleport services. Four-stud ReadVoxels and WriteVoxels operate on edits made during the session. Continuous vertical spans share a box with the top material. Primitive fills are separate proxies. An air fill removes intersecting proxies in full. Saved terrain voxels are not imported. Confirm any result that depends on these differences in the Roblox engine. The runner never opens Studio as a fallback.

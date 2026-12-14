@@ -15,7 +15,12 @@ impl Agent {
     }
     fn with_options(extra: &[&str]) -> Self {
         let mut proc = Command::new(env!("CARGO_BIN_EXE_rbx-headless"))
-            .args(["mcp", "--empty", "--timeout", "2"])
+            .args(["mcp", "--timeout", "2"])
+            .args(if extra.contains(&"-p") {
+                Vec::new()
+            } else {
+                vec!["--empty"]
+            })
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -67,7 +72,7 @@ fn tools_session_isolation_remote_actions_and_restore() {
             .as_array()
             .unwrap()
             .len(),
-        14
+        17
     );
     let bad = a.request(
         "tools/call",
@@ -213,4 +218,88 @@ fn session_switches_between_replay_and_video() {
             .len()
             > 100
     );
+}
+
+#[test]
+fn agent_starts_scripts_and_restores_live_physics() {
+    let mut a = Agent::start();
+    let s = a.call("start_server", json!({"players":0}))["session"].clone();
+    a.call("execute_luau",json!({"session":s,"code":r#"
+ local scripts=game:GetService("ServerScriptService")
+ local skip=Instance.new("Script")
+ skip.Enabled=false skip.Source="error('disabled')" skip.Parent=scripts
+ local main=Instance.new("Script")
+ main.Name="Main" main.Parent=scripts
+ main.Source=[=[
+ local part=Instance.new("Part")
+ part.Name="Ground" part.Anchored=true part.Size=Vector3.new(100,1,100)
+ part.Parent=workspace
+ local m=game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"),Enum.HumanoidRigType.R15)
+ m.Parent=workspace m.Name="Agent" m:PivotTo(CFrame.new(0,5,0))
+ m.Humanoid:MoveTo(Vector3.new(20,3.5,0))
+ ]=]
+ "#}));
+    let started = a.call("start_scripts", json!({"session":s}));
+    assert_eq!(started["value"][0], "ServerScriptService.Main");
+    a.call("advance_time", json!({"session":s,"seconds":0.5}));
+    let info = a.call("simulation_status", json!({"session":s}));
+    assert!(info["value"]["physics"]["steps"].as_u64().unwrap() >= 29);
+    let query =
+        json!({"session":s,"path":"Workspace.Agent.HumanoidRootPart","properties":["Position"]});
+    let before = a.call("inspect_instance", query.clone());
+    a.call("snapshot_state", json!({"session":s,"name":"walk"}));
+    a.call("advance_time", json!({"session":s,"seconds":1.0}));
+    assert_ne!(
+        before["value"],
+        a.call("inspect_instance", query.clone())["value"]
+    );
+    a.call("restore_state", json!({"session":s,"name":"walk"}));
+    assert_eq!(before["value"], a.call("inspect_instance", query)["value"]);
+}
+
+#[test]
+fn agent_plays_fresh_session_and_replays_join() {
+    let mut a = Agent::start();
+    let s = a.call("start_server", json!({"players":0}))["session"].clone();
+    a.call("execute_luau",json!({"session":s,"code":r#"
+        local server=Instance.new("Script")
+        server.Source="game.Players.PlayerAdded:Connect(function(p) p:SetAttribute('Ready',true) end)"
+        server.Parent=game:GetService("ServerScriptService")
+        local client=Instance.new("LocalScript")
+        client.Source="_G.ready=game.Players.LocalPlayer:GetAttribute('Ready')"
+        client.Parent=game:GetService("ReplicatedFirst")
+    "#}));
+    let play = a.call(
+        "play_session",
+        json!({"session":s,"players":2,"seconds":0.1}),
+    );
+    assert_eq!(play["value"]["players"], 2);
+    assert_eq!(play["value"]["clientScripts"].as_array().unwrap().len(), 2);
+    a.call("snapshot_state", json!({"session":s,"name":"live"}));
+    a.call("spawn_player", json!({"session":s,"userId":9}));
+    assert_eq!(
+        a.call(
+            "execute_luau",
+            json!({"session":s,"userId":9,"code":"return _G.ready"})
+        )["value"],
+        true
+    );
+    a.call("restore_state", json!({"session":s,"name":"live"}));
+    assert_eq!(
+        a.call("simulation_status", json!({"session":s}))["value"]["players"],
+        2
+    );
+}
+
+#[test]
+fn project_can_be_played_in_one_agent_call() {
+    let mut a = Agent::with_options(&["-p", "examples/play"]);
+    let result = a.call("start_server", json!({"play":true,"players":2,"seconds":1}));
+    assert_eq!(result["value"]["messages"], 2);
+    assert_eq!(result["value"]["players"], 2);
+    let r = a.call(
+        "execute_luau",
+        json!({"session":result["session"],"userId":2,"code":"return _G.score"}),
+    );
+    assert_eq!(r["value"], 42);
 }

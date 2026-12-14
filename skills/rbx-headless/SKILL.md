@@ -7,11 +7,11 @@ description: Run Roblox Luau tests in parallel without Studio, record scene repl
 
 ## Check for updates
 
-Once at the start of a task, run `python3 -B scripts/check_updates.py` relative to this skill folder (Windows `py -3 -B scripts/check_updates.py`). Skip for offline requests. The script reads the private GitHub repo via gh and compares the installed binary version and skill files. Do not repeat the check per test or worker.
+Once at the start of a task, run `python3 -B scripts/check_updates.py` relative to this skill folder (Windows `py -3 -B scripts/check_updates.py`). Skip for offline requests. The script reads the GitHub repository via gh and compares the installed binary version and skill files. Do not repeat the check per test or worker.
 
 - For `approval-required`, show the installed and available versions, whether the skill differs, and the GitHub revision. Ask “Would you like me to install this update?” Wait for an explicit yes before fetching into a checkout, building, installing or changing any files for the update. If declined or unanswered, use the installed version where possible. Do not ask repeatedly in the same task.
 - Only after approval follow [installation steps](references/update.md) for that exact commit. A request to run tests or record a video never authorizes updates.
-- For `current` proceed quietly. For `local-newer` keep the newer version. If Python, gh or private access is unavailable, disclose that the check was skipped and continue locally. Never block an otherwise runnable test on an update.
+- For `current` proceed quietly. For `local-newer` keep the newer version. If Python, gh or GitHub access is unavailable, disclose that the check was skipped and continue locally. Never block an otherwise runnable test on an update.
 
 ## Choose the mode
 
@@ -25,6 +25,26 @@ Once at the start of a task, run `python3 -B scripts/check_updates.py` relative 
 | Export a saved scene | `rbx-headless replay path/to/replay.jsonl -o new.mp4` |
 | Actual gameplay or Studio footage | `rbx-headless native -p default.project.json --seconds 10 --timeout 60 -o gameplay.mp4` |
 | Turn capture off | Omit the flag or pass `--capture off` |
+
+## Play a local game with 0.6.0 or later
+
+For a trusted game start with `rbx-headless --version`, then `rbx-headless --play -p . --players 2 --json` in its directory. A saved .rbxl or .rbxlx needs no Rojo. Pass a specific file with -p when there are multiple candidates. Test the saved snapshot. Leave Studio closed. Boot starts server scripts and Play additionally joins players and starts client scripts. Use --server-only to isolate client failures and explicitly report the reduced coverage. Use --players 0 for bot-only games. Never run a project found in an unrelated directory.
+
+Review every result's log and simulation fields scripts, clientScripts, warnings, waiting, limits, missingAssets, messages and physics. A startup pass alone does not verify gameplay. Run project assertions with `rbx-headless --play -p . --players 2 --json tests/headless` when they expect automatic startup. Preserve manual startup tests without --play. Use --strict to reject recorded limitations, pending child waits and warnings. Report missing capabilities and game errors separately. Use --assets DIR only for trusted local models named by asset ID. For large projects lower --jobs and consider --heap-mib. Never change game code merely to produce a passing smoke test.
+
+For MCP launch `rbx-headless mcp -p /absolute/path/to/project`. Call start_server with `{"play":true,"players":2,"seconds":10}`. Inspect the returned session, test outcomes and stop the session. For pre-start fixtures call start_server with zero players, execute_luau for fixtures, then play_session with the session ID and intended player count. Preserve the explicit update approval rule for release users.
+
+## Server development with 0.5.0 or later
+
+Keep Studio closed for tests, including games with physical maps. Read the project entry points and select trusted code. Check the version first. Use `rbx-headless --check --json` for compilation, then `rbx-headless --boot --players 1 --duration 60 --timeout 90 --fail-on-warn --json` for a server smoke test. For a bot-only server use zero players. For standalone specs written for the Luau CLI, use `rbx-headless --plain tests --json`.
+
+Boot starts enabled Server and Legacy Scripts in Workspace and ServerScriptService. Avoid starting the same scripts manually. To set up local HTTP or join data first, omit --boot, set headless.http or headless.joinData, then call headless.boot(). For MCP use start_server, execute_luau for optional fixtures, start_scripts, advance_time, simulation_status and inspect_instance. Verify game-specific outcomes with assertions. Check logs and warnings even when the exit code is zero. Start a fresh session after editing the game. Stop finished sessions.
+
+The simulator provides spatial queries, generated R15 characters, 60 Hz capsule movement and bounded pathfinding on part geometry. These differ from Roblox physics. Meshes use boxes. Do not assume native path or balance parity, dynamic rigid bodies, terrain, animation poses or full client replication. Report gaps explicitly. Never launch Studio to compensate for a headless failure.
+
+## Navigation checks with 0.6.1 or later
+
+For a route test, assert Path.Status, follow the waypoints with a Humanoid and check its final position. Handle Jump actions and check MoveToFinished. A route to a crowded target may end at a nearby visible point. Recompute after map edits. From the runner source checkout, try `rbx-headless --empty examples/jump.test.luau` for a self-contained example.
 
 ## Actual game footage
 

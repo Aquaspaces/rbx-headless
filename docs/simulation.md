@@ -1,0 +1,70 @@
+# Run a game server without Studio
+
+Use a trusted Rojo project, .rbxl or .rbxlx. All examples here run locally. No Studio process, player client executable, login or display is needed. The native recording command remains separate.
+
+For automatic joins, script startup and client replication, see [Play](play.md). This page describes lower-level controls.
+
+## Test an edit
+
+```sh
+rbx-headless --check
+rbx-headless --boot --players 1 --duration 60 --timeout 90 --fail-on-warn --json
+rbx-headless --boot --players 4 --repeat 8 --jobs 4 --timeout 90 tests/headless/round.test.luau
+```
+
+The first command compiles scripts. The second starts enabled Legacy and Server Scripts under ServerScriptService and Workspace in full-name order. Boot fails if it finds none. With no test path it only checks startup and the requested virtual duration. Review the final Simulation line and add game-specific assertions before treating a run as a gameplay pass. The third command expects a test you write for your project. Its worker starts a clean server before each test. For example, if the game sets a Round attribute when combat starts, save this as tests/headless/round.test.luau.
+
+```luau
+local deadline = time() + 60
+repeat
+    task.wait(0.25)
+until workspace:GetAttribute("Round") or time() >= deadline
+assert((workspace:GetAttribute("Round") or 0) > 0, "round did not start")
+print(game:GetService("HttpService"):JSONEncode(headless.status()))
+```
+
+Use `--plain tests` for standalone Luau specs that depend on the absence of Roblox globals. It skips project discovery and provides relative file imports. This is a test environment with the runner's scheduler, not a full external Luau CLI.
+
+For a fixture that must be ready before startup, omit `--boot` and call `headless.boot()` after setting up the fixture. The function returns paths started on that call and skips scripts already started. Calling `headless.start(script)` explicitly still requests a fresh execution. The `--boot` mode leaves LocalScripts stopped. Call `headless.startClient` or `headless.runClients` for trusted client entry points.
+
+```luau
+local http = game:GetService("HttpService")
+headless.http = function(method, url, body)
+    assert(method == "GET" and url == "https://example.invalid/match")
+    return http:JSONEncode({ map = "Practice", round = 1 })
+end
+headless.joinData = { [1] = { TeleportData = { practice = true } } }
+headless.ping = { [1] = 0.04 }
+assert(#headless.boot() > 0)
+task.wait(2)
+assert(headless.status().warnings == 0)
+```
+
+GetAsync and PostAsync only call the local fixture. Missing fixtures throw. No HTTP requests are issued. Analytics calls append to headless.analytics without delivering events. The warning counter counts calls to the shared warn function, including warnings intentionally emitted by tests. Errors that a game catches and discards cannot be detected automatically.
+
+## Query and move through a world
+
+Run `rbx-headless --empty examples/navigation.test.luau` to create an obstacle, compute a detour, walk a character through the waypoints and check the line of sight after destroying the wall.
+
+- Raycast, Spherecast and GetPartsInPart use a Rust spatial index and Parry geometry. Include and exclude descendants, CanQuery and RespectCanCollide are supported. Query results and paths are Luau tables. Parts enter the index on the first query or character step. Subsequent changes are applied before queries. The parts counter reports the last synchronized index.
+- Blocks, rotated boxes, balls, cylinders and wedges use primitive shapes. Meshes and unions use boxes. Unequal ball and cylinder diameters use the smaller radius. Queries respect collision group filters. Character movement uses solid geometry. Terrain edits use column proxies and welded assembly physics is outside the model.
+- Generated R15 characters use a block rig and a swept capsule against placed solids. Move, MoveTo, gravity, jumps, velocity changes, step climbing, sliding, scaling and health use the 60 Hz virtual clock. Characters do not push each other. Loose parts do not have general rigid-body dynamics. Animation tracks track playback state without evaluating uploaded poses. The tween subset supports non-repeating Linear, Sine, Quad, Cubic, Quart, Quint, Circular, Exponential and Back easing.
+- PathfindingService uses bounded A* with separate elevations for stacked floors. The grid step is one to four studs. A failed search with a step above two studs retries at half the step. The runner merges straight, level segments up to the requested waypoint spacing and retains turns and jumps.
+- Server updates reach connected client copies on headless.sync(). Spatial queries from a client use the server index and return only mapped replicas. Client-only geometry is excluded. Rendering, device input, network ownership, streaming, live services and timing remain separate validation concerns.
+
+Use these results for iteration, regression tests and screening balance changes. Matching seeds and shape counts do not guarantee the same paths, round winners or card win rates as the Roblox engine. Confirm decisions sensitive to those differences in Roblox.
+
+## Navigation checks
+
+Run these commands from a source checkout. Each example creates its own map and follows the waypoints with a simulated Humanoid.
+
+```sh
+rbx-headless --empty examples/navigation.test.luau
+rbx-headless --empty examples/jump.test.luau
+```
+
+The planner projects airborne endpoints down to solid support within about 40 studs. A point slightly inside a platform can project up by at most 1.5 studs. At an obstacle the first or last usable stance can be offset by up to the agent radius plus half a stud. Check where the character lands if a test needs exact contact.
+
+The planner checks the agent capsule along horizontal and vertical segments. It samples the ground between landings and marks short gaps and rises over 1.5 studs as jumps. It allows rises up to five studs with jumping enabled and drops up to 12 studs. These checks approximate a jump. Actual movement depends on speed, gravity and jump power.
+
+A path can miss a narrow opening or an obstacle between samples. The search stops after roughly 4,500 sampled cells per pass. A failed search returns `NoPath` with no waypoints. Recompute after geometry changes. Validate movement with `MoveToFinished` and an assertion on the final position, especially on slopes, thin ledges and stacked floors.

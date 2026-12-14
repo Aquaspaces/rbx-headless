@@ -36,18 +36,25 @@ local epoch = host.epoch or os.time()
 method("Workspace", "GetServerTimeNow", function()
 	return epoch + clock()
 end)
+local waits = {}
 method("Instance", "WaitForChild", function(self, name, timeout)
 	local start = clock()
+	local key = coroutine.running()
 	while true do
 		local child = self:FindFirstChild(name)
 		if child then
+			waits[key] = nil
 			return child
 		end
-		if clock() - start >= (timeout or 5) then
+		if clock() - start >= (timeout or (if host.playing then 30 else 5)) then
+			waits[key] = nil
 			if timeout then
 				return nil
 			end
 			error("Missing child " .. self:GetFullName() .. "." .. name, 2)
+		end
+		if not waits[key] then
+			waits[key] = { path = self:GetFullName() .. "." .. name, start = start, timeout = timeout }
 		end
 		task.wait()
 	end
@@ -97,23 +104,47 @@ function headless.join(id, name)
 	player.UserId = id
 	player.Name = name or ("Player" .. id)
 	player.DisplayName = player.Name
+	if host.playing then
+		for _, class in { "PlayerGui", "Backpack", "StarterGear" } do
+			Instance.new(class).Parent = player
+		end
+		for _, o in game:GetService("StarterGui"):GetChildren() do
+			o:Clone().Parent = player.PlayerGui
+		end
+		for _, o in game:GetService("StarterPack"):GetChildren() do
+			o:Clone().Parent = player.Backpack
+		end
+	end
 	player.Parent = players
 	if headless.sync then
 		headless.sync()
 		headless.playerEvent("PlayerAdded", player)
 	end
 	players.PlayerAdded:fire(player)
+	if host.playing and player.Parent == players then
+		if players.CharacterAutoLoads and not player.Character then
+			player:LoadCharacter()
+		end
+		if not host.noClients and not host.joining then
+			host.launchClient(player)
+		end
+	end
 	return player
 end
 function headless.leave(player)
 	assert(player.Parent == players, "Player already left")
 	players.PlayerRemoving:fire(player)
+	if player.Character then
+		player.CharacterRemoving:fire(player.Character)
+		player.Character:Destroy()
+		player.Character = nil
+	end
 	headless.playerEvent("PlayerRemoving", player)
 	headless.disconnect(player)
 	player.Parent = nil
 	headless.sync()
 end
-for i = 1, host.players do
+for i = 1, if host.play then 0 else host.players do
 	headless.join(i)
 end
 
@@ -138,18 +169,28 @@ setupStores(host, headless, clock, sleep, task.cancel)
 -- Independent, repeatable streams. This does not reproduce Roblox's RNG sequence.
 local Random = {}
 function Random.new(seed)
-	local state = math.floor(seed or math.random(1, 2147483646)) % 2147483646 + 1
-	for _ = 1, 4 do
-		state = (state * 48271) % 2147483647
-	end
+	local draw = host.stream(seed or math.random(1, 2147483646))
 	local rng = {}
 	function rng:NextNumber(low, high)
-		state = (state * 48271) % 2147483647
 		low, high = low or 0, high or 1
-		return low + (high - low) * ((state - 1) / 2147483646)
+		return low + (high - low) * draw()
 	end
 	function rng:NextInteger(low, high)
-		return math.floor(self:NextNumber(low, high + 1))
+		low, high = math.floor(low), math.floor(high)
+		assert(high >= low and high - low < 4294967295, "invalid integer range")
+		return low + draw(high - low + 1)
+	end
+	function rng:Shuffle(items)
+		for i = #items, 2, -1 do
+			local j = self:NextInteger(1, i)
+			items[i], items[j] = items[j], items[i]
+		end
+	end
+	function rng:NextUnitVector()
+		local z = self:NextNumber(-1, 1)
+		local theta = self:NextNumber(0, 2 * math.pi)
+		local r = math.sqrt(math.max(0, 1 - z * z))
+		return Vector3.new(r * math.cos(theta), r * math.sin(theta), z)
 	end
 	return rng
 end
@@ -181,7 +222,7 @@ local sawCheck, sawSummary, failed = false, false, false
 function shared.print(...)
 	local text = ...
 	if type(text) == "string" and text:match("^%[AUTOTEST%] ") then
-		if text:match("^%[AUTOTEST%] FAIL") then
+		if text:match("^%[AUTOTEST%] FAIL") or text:match("^%[AUTOTEST%] .-module failed") then
 			failed = true
 		end
 		if text:match("^%[AUTOTEST%] PASS") then
@@ -197,14 +238,33 @@ function shared.print(...)
 	end
 	print(...)
 end
+local warnings = 0
 function shared.warn(...)
+	warnings += 1
+	local text = ...
+	if type(text) == "string" and (text:match("^%[AUTOTEST%] .-failed:") or text:match("^%[AUTOTEST%] FAIL")) then
+		failed = true
+	end
 	local args = table.pack(...)
 	for i = 1, args.n do
 		args[i] = tostring(args[i])
 	end
 	warn(table.concat(args, " ", 1, args.n))
 end
-local server = { cache = {}, loading = {}, globals = shared }
+host.physics(host, shared, workspace, heartbeat, signal)
+host.services(host, shared, heartbeat, signal)
+shared.tick = function()
+	return epoch + clock()
+end
+shared.elapsedTime = clock
+shared.Workspace = workspace
+shared.Game = game
+if host.plain then
+	host.plain._G = {}
+	host.plain.warn = shared.warn
+	host.plain.print = shared.print
+end
+local server = { cache = {}, loading = {}, globals = host.plain or shared }
 local function compile(src, name, script, path, isTest, context)
 	context = context or server
 	local cache, loading = context.cache, context.loading
@@ -221,6 +281,9 @@ local function compile(src, name, script, path, isTest, context)
 		else
 			assert(typeof(target) == "Instance" and target:IsA("ModuleScript"), "require expects a ModuleScript")
 			key, module, label = target, target, target:GetFullName()
+		end
+		if context.controls and context.controls == key then
+			host.limit("keyboardControls")
 		end
 		if cache[key] ~= nil then
 			return cache[key]
@@ -242,11 +305,118 @@ local function compile(src, name, script, path, isTest, context)
 end
 setmetatable(shared, { __index = base })
 setupClients(host, headless, compile, shared, task, testTask, within, signal, eventProperty, callbackProperty)
+local started = {}
 function headless.start(script)
 	assert(script:IsA("Script"), "Expected a server Script")
+	started[script] = true
 	return task.spawn(compile(script.Source, script:GetFullName(), script))
 end
 
+function headless.boot()
+	local scripts = {}
+	local storage = game:GetService("ReplicatedStorage")
+	for _, root in { game:GetService("ServerScriptService"), workspace, storage } do
+		for _, obj in root:GetDescendants() do
+			if
+				obj.ClassName == "Script"
+				and not obj.Disabled
+				and not started[obj]
+				and (root ~= storage or obj.RunContext == Enum.RunContext.Server)
+				and (obj.RunContext == Enum.RunContext.Legacy or obj.RunContext == Enum.RunContext.Server)
+			then
+				table.insert(scripts, obj)
+			end
+		end
+	end
+	table.sort(scripts, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
+	local names = {}
+	for _, obj in scripts do
+		if obj.Parent and not obj.Disabled then
+			table.insert(names, obj:GetFullName())
+			headless.start(obj)
+		end
+	end
+	return names
+end
+function headless.play(count, serverOnly)
+	assert(
+		not host.playing and not next(started) and #players:GetPlayers() == 0,
+		"Play needs a fresh zero-player session"
+	)
+	host.playing, host.noClients = true, serverOnly
+	if not workspace:FindFirstChildOfClass("Terrain") then
+		Instance.new("Terrain").Parent = workspace
+	end
+	local names = headless.boot()
+	host.joining = true
+	-- StarterCharacterScripts can contain ordinary server scripts as well.
+	workspace.DescendantAdded:Connect(function(obj)
+		if
+			obj.ClassName == "Script"
+			and obj.RunContext ~= Enum.RunContext.Client
+			and not obj.Disabled
+			and not started[obj]
+		then
+			task.defer(function()
+				if obj.Parent and obj:IsDescendantOf(workspace) and not obj.Disabled and not started[obj] then
+					headless.start(obj)
+				end
+			end)
+		end
+	end)
+	for i = 1, count do
+		headless.join(i)
+	end
+	host.joining = false
+	if not serverOnly then
+		host.autoSync(heartbeat)
+		for _, p in players:GetPlayers() do
+			host.launchClient(p)
+		end
+	end
+	assert(
+		#names > 0 or #host.clientScripts > 0,
+		"No enabled scripts started. Check the script locations, client mode and player count."
+	)
+end
+function headless.status()
+	local names, pending = {}, {}
+	for co, name in waits do
+		if coroutine.status(co) ~= "dead" then
+			table.insert(pending, name.path)
+		end
+	end
+	table.sort(pending)
+	for obj in started do
+		if obj.Parent then
+			table.insert(names, obj:GetFullName())
+		end
+	end
+	table.sort(names)
+	return {
+		scripts = names,
+		waiting = pending,
+		clientScripts = table.clone(host.clientScripts),
+		limits = table.clone(headless.limits),
+		missingAssets = table.clone(headless.missingAssets),
+		messages = #headless.messages,
+		seed = headless.seed,
+		warmup = host.warmup,
+		warnings = warnings,
+		physics = table.clone(headless.physics),
+		analytics = #headless.analytics,
+		players = #players:GetPlayers(),
+		time = clock(),
+	}
+end
+host.status = function()
+	return host.encode(headless.status())
+end
+host.checks = function()
+	assert(not failed, "AutoTest reported failures")
+end
 if host.session then
 	return agent(host, headless, compile, run, sleep, clock)
 end
@@ -254,6 +424,16 @@ end
 return function(src, name)
 	local test = compile(src, name, nil, name, true)
 	run(function()
+		if host.play then
+			if host.warmup > 0 then
+				sleep(host.warmup)
+			end
+			headless.play(host.players, host.serverOnly)
+		elseif host.boot then
+			local names = headless.boot()
+			assert(#names > 0, "No enabled server scripts found")
+			print("Started", table.concat(names, ", "))
+		end
 		local result = test()
 		if type(result) == "function" then
 			result = result()
@@ -263,6 +443,24 @@ return function(src, name)
 		end
 		assert(result == nil or result == true, "Test must assert, return true or return a test function")
 	end)
+	if host.boot or host.play then
+		print("Simulation", host.encode(headless.status()))
+	end
+	if host.play then
+		for co, w in waits do
+			if not w.timeout and coroutine.status(co) ~= "dead" and clock() - w.start >= 5 then
+				error("Unresolved WaitForChild at end of Play: " .. w.path)
+			end
+		end
+	end
+	if host.strict then
+		local status = headless.status()
+		assert(not next(status.limits), "Play used approximations or missing fixtures: " .. host.encode(status.limits))
+		assert(#status.waiting == 0, "Unresolved WaitForChild: " .. table.concat(status.waiting, ", "))
+	end
+	if host.failOnWarn then
+		assert(warnings == 0, tostring(warnings) .. " warning(s) emitted")
+	end
 	assert(not failed, "AutoTest reported failures")
 	assert(not sawCheck or sawSummary, "Missing AutoTest summary")
 end

@@ -42,6 +42,10 @@ impl Worker {
         if let Some(p) = &session.place {
             cmd.arg("--project").arg(p);
         }
+        cmd.arg("--heap-mib").arg(session.heap_mib.to_string());
+        if let Some(root) = &session.assets {
+            cmd.arg("--assets").arg(root);
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -99,6 +103,8 @@ pub struct Session {
     seed: u64,
     epoch: u64,
     timeout: Duration,
+    heap_mib: u32,
+    assets: Option<PathBuf>,
     journal: Journal,
     snapshots: HashMap<String, Journal>,
     errors: VecDeque<String>,
@@ -115,14 +121,30 @@ impl Session {
             fs::copy(path, &dest)?;
             place = Some(dest);
         }
+        let assets = if let Some(root) = &args.assets {
+            let snapshot = temp.path().join("assets");
+            fs::create_dir(&snapshot)?;
+            for file in crate::runtime::local_models(root)?.into_values() {
+                fs::copy(&file, snapshot.join(file.file_name().unwrap()))?;
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         Ok(Self {
+            assets,
+            heap_mib: args.heap_mib,
             worker: None,
             fps: args.fps,
             destination: args.capture_dir.clone(),
             capture: None,
             _temp: temp,
             place,
-            players: input["players"].as_u64().unwrap_or(1),
+            players: if input["play"] == true {
+                0
+            } else {
+                input["players"].as_u64().unwrap_or(1)
+            },
             seed: input["seed"].as_u64().unwrap_or(1),
             epoch: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             timeout: Duration::from_secs(args.timeout),

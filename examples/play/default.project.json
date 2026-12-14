@@ -1,0 +1,27 @@
+{
+  "name": "PlayCheck",
+  "tree": {
+    "$className": "DataModel",
+    "Workspace": {
+      "$className": "Workspace",
+      "Floor": {"$className": "Part", "$properties": {"Anchored": true, "Size": [80, 2, 80]}}
+    },
+    "ServerScriptService": {
+      "$className": "ServerScriptService",
+      "Server": {"$path": "Server.server.luau"}
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "Client": {"$path": "Client.client.luau"}
+      },
+      "StarterCharacterScripts": {
+        "$className": "StarterCharacterScripts",
+        "Spawn": {"$path": "Spawn.client.luau"}
+      }
+    },
+    "StarterGui": {"$className": "StarterGui","Hud": {"$className": "ScreenGui","Load": {"$path": "Load.client.luau"}}},
+    "ReplicatedFirst": {"$className":"ReplicatedFirst","Early":{"$path":"Early.client.luau"}}
+  }
+}

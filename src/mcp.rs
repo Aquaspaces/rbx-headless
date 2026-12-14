@@ -24,9 +24,27 @@ fn tools() -> Vec<Value> {
     };
     add(
         "start_server",
-        "Create an isolated simulation of the configured project. Returns a session ID. Scripts start explicitly.",
+        "Create an isolated simulation of the configured project. Returns a session ID. Set play=true to boot the game and join simulated players immediately.",
         json!({"players":{"type":"integer","minimum":0,"maximum":1000,"default":1},
-        "seed":{"type":"integer","minimum":0,"maximum":4294967295_u32,"default":1}}),
+        "seed":{"type":"integer","minimum":0,"maximum":4294967295_u32,"default":1}, "play":{"type":"boolean"},"serverOnly":{"type":"boolean"},"seconds":{"type":"number","minimum":0,"maximum":3600,"default":10}}),
+        &[],
+    );
+    add(
+        "play_session",
+        "On a fresh zero-player session, start server scripts, join players, run client scripts and advance virtual time. Returns startup and compatibility diagnostics.",
+        json!({"players":{"type":"integer","minimum":0,"maximum":1000,"default":1},"seconds":{"type":"number","minimum":0,"maximum":3600,"default":10},"serverOnly":{"type":"boolean"}}),
+        &[],
+    );
+    add(
+        "start_scripts",
+        "Start enabled server Scripts in ServerScriptService and Workspace once. Returns their paths.",
+        json!({}),
+        &[],
+    );
+    add(
+        "simulation_status",
+        "Inspect server scripts, warnings, local analytics count, virtual time, players, casts, movement and pathfinding counters.",
+        json!({}),
         &[],
     );
     add(
@@ -128,6 +146,7 @@ fn validate(schema: &Value, input: &Value) -> Result<()> {
                         .as_array()
                         .is_none_or(|values| values.contains(v))
             }),
+            Some("boolean") => v.is_boolean(),
             Some("array") => v
                 .as_array()
                 .is_some_and(|a| spec["items"].is_null() || a.iter().all(Value::is_string)),
@@ -159,6 +178,11 @@ impl Server {
             ensure!(
                 self.sessions.len() < 8,
                 "Limit of eight servers per connection"
+            );
+            ensure!(
+                input["play"] == true
+                    || (input.get("seconds").is_none() && input.get("serverOnly").is_none()),
+                "seconds and serverOnly require play=true"
             );
             let mut session = Session::new(args, &input)?;
             let mut result = session.call(name, input)?;

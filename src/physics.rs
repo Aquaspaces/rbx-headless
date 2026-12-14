@@ -1,0 +1,721 @@
+use mlua::{Function, Lua, Table, ffi};
+pub fn install(lua: &Lua, host: &Table) -> mlua::Result<()> {
+    // Lune resolves reflected properties before extension getters. Interpose
+    // Position/CFrame and change tracking on this worker's Instance type only.
+    // SAFETY: game is a live userdata. The protected callback replaces its
+    // one argument with its metatable and never holds the state beyond it.
+    let game = lua.globals().get::<mlua::AnyUserData>("game")?;
+    let mt: Table = unsafe {
+        lua.exec_raw(game, |l| {
+            ffi::lua_getmetatable(l, -1);
+            ffi::lua_remove(l, -2);
+        })?
+    };
+    host.set("instanceMeta", mt)?;
+    host.set(
+        "physics",
+        lua.load(include_str!("physics.luau"))
+            .set_name("@physics")
+            .eval::<Function>()?,
+    )?;
+    bind(lua, host)
+}
+
+use lune_roblox::datatypes::types::{CFrame, Vector3};
+use mlua::{Error, Result, UserDataRef as Ref};
+use parry3d::{
+    bounding_volume::{Aabb, BoundingVolume},
+    math::{Pose, Rot3, Vector as V},
+    query::{self, Ray, ShapeCastOptions},
+    shape::{Ball, Capsule, Shape, SharedShape},
+};
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
+    rc::Rc,
+};
+
+fn vec(v: &Vector3) -> V {
+    V::from_array(v.0.to_array())
+}
+fn lua_vec(v: V) -> Vector3 {
+    Vector3(glam::Vec3::from_array(v.to_array()))
+}
+type Cell = (i32, i32);
+struct Body {
+    pose: Pose,
+    shape: SharedShape,
+    bounds: Aabb,
+    solid: bool,
+}
+impl Body {
+    fn new(cf: &CFrame, size: &Vector3, kind: &str, solid: bool) -> Result<Self> {
+        let rot = glam::Quat::from_mat4(&cf.0).normalize();
+        let mut pose = Pose::from_parts(
+            V::from_array(cf.0.w_axis.truncate().to_array()),
+            Rot3::from_array(rot.to_array()),
+        );
+        let half = vec(size).abs() * 0.5;
+        if !pose.is_finite() || !half.is_finite() {
+            return Err(Error::runtime("nonfinite collision geometry"));
+        }
+        let h = half.max(V::splat(0.0001));
+        let box_shape = || SharedShape::cuboid(h.x, h.y, h.z);
+        let shape = match kind {
+            "Ball" => SharedShape::ball(h.min_element()),
+            "Cylinder" => {
+                pose.rotation *= Rot3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                SharedShape::cylinder(h.x, h.y.min(h.z))
+            }
+            "Wedge" | "WedgePart" | "CornerWedgePart" | "CornerWedge" => {
+                let mut pts = vec![];
+                for x in [-h.x, h.x] {
+                    for z in [-h.z, h.z] {
+                        pts.push(V::new(x, -h.y, z));
+                    }
+                    if kind.starts_with("Wedge") {
+                        pts.push(V::new(x, h.y, h.z));
+                    }
+                }
+                if kind.starts_with("Corner") {
+                    pts.push(V::new(h.x, h.y, -h.z));
+                }
+                SharedShape::convex_hull(&pts).unwrap_or_else(box_shape)
+            }
+            _ => box_shape(),
+        };
+        let bounds = shape.compute_aabb(&pose);
+        Ok(Self {
+            pose,
+            shape,
+            bounds,
+            solid,
+        })
+    }
+}
+#[derive(Default)]
+struct World {
+    parts: HashMap<u32, Body>,
+    grid: HashMap<Cell, Vec<u32>>,
+    large: Vec<u32>,
+}
+fn span(a: &Aabb) -> Option<(Cell, Cell)> {
+    let cell = |v: f32| (v / 16.).floor() as i32;
+    let (x, z, u, w) = (
+        cell(a.mins.x),
+        cell(a.mins.z),
+        cell(a.maxs.x),
+        cell(a.maxs.z),
+    );
+    if u.abs_diff(x) > 64 || w.abs_diff(z) > 64 {
+        None
+    } else {
+        Some(((x, z), (u, w)))
+    }
+}
+impl World {
+    fn change(&mut self, id: u32, b: Option<Body>) {
+        if let Some(old) = self.parts.remove(&id) {
+            if let Some(((x, z), (u, w))) = span(&old.bounds) {
+                for a in x..=u {
+                    for b in z..=w {
+                        if let Some(v) = self.grid.get_mut(&(a, b)) {
+                            v.retain(|&i| i != id);
+                            if v.is_empty() {
+                                self.grid.remove(&(a, b));
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.large.retain(|&i| i != id)
+            }
+        }
+        if let Some(o) = b {
+            if let Some(((x, z), (u, w))) = span(&o.bounds) {
+                for a in x..=u {
+                    for b in z..=w {
+                        self.grid.entry((a, b)).or_default().push(id);
+                    }
+                }
+            } else {
+                self.large.push(id);
+            }
+            self.parts.insert(id, o);
+        }
+    }
+    fn nearby(&self, bounds: &Aabb) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if let Some(((x, z), (u, w))) = span(bounds) {
+            ids.extend_from_slice(&self.large);
+            for a in x..=u {
+                for b in z..=w {
+                    if let Some(v) = self.grid.get(&(a, b)) {
+                        ids.extend_from_slice(v)
+                    }
+                }
+            }
+        } else {
+            ids.extend(self.parts.keys().copied())
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|i| self.parts[i].bounds.intersects(bounds));
+        ids
+    }
+    fn ray(&self, p: V, d: V, r: f32) -> Vec<(u32, f32, V)> {
+        let mut hits = vec![];
+        if !p.is_finite() || !d.is_finite() || d.length_squared() < 1e-12 {
+            return hits;
+        }
+        let ext = V::splat(r);
+        for id in self.nearby(&Aabb::new(p.min(p + d) - ext, p.max(p + d) + ext)) {
+            let b = &self.parts[&id];
+            if r == 0. {
+                if let Some(h) =
+                    b.shape
+                        .cast_ray_and_get_normal(&b.pose, &Ray::new(p, d), 1., false)
+                {
+                    hits.push((id, h.time_of_impact, h.normal));
+                }
+            } else if let Some((t, n)) = sweep(b, &Ball::new(r), p, d)
+                && t > 0.
+            {
+                hits.push((id, t, n));
+            }
+        }
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        hits
+    }
+    fn motion(&self, p: V, d: V, r: f32, half: f32) -> Option<(f32, V, u32)> {
+        let ext = V::new(r, half, r);
+        let capsule = Capsule::new_y((half - r).max(0.), r);
+        let mut best = None;
+        for id in self.nearby(&Aabb::new(p.min(p + d) - ext, p.max(p + d) + ext)) {
+            let b = &self.parts[&id];
+            if b.solid
+                && let Some((t, n)) = sweep(b, &capsule, p, d)
+                && n.dot(d) < -0.000001
+                && best.is_none_or(|(prev, _, _)| t < prev)
+            {
+                best = Some((t, n, id))
+            }
+        }
+        best
+    }
+    fn step(&self, mut p: V, mut v: V, dt: f32, scale: f32) -> (V, V, u32) {
+        let r = 1.05 * scale;
+        let half = 2.65 * scale;
+        // The root is approximately three studs above the character's feet.
+        let offset = V::Y * (half - 3. * scale);
+        p += offset;
+        let mut left = dt;
+        let mut floor = 0;
+        for _ in 0..4 {
+            let d = v * left;
+            if d.length_squared() < 1e-12 {
+                break;
+            }
+            let Some((t, n, id)) = self.motion(p, d, r, half) else {
+                p += d;
+                break;
+            };
+            // Try stepping onto a low ledge only from a supported stance.
+            if n.y < 0.5 && v.y <= 0. && v.y > -12. && (d.x * d.x + d.z * d.z) > 0.00001 {
+                let up = V::Y * 1.45 * scale;
+                let flat = d.with_y(0.);
+                if self
+                    .motion(p, -V::Y * 0.12, r, half)
+                    .is_some_and(|(_, n, _)| n.y > 0.65)
+                    && self.motion(p, up, r, half).is_none()
+                    && self.motion(p + up, flat, r, half).is_none()
+                    && let Some((f, support, part)) = self.motion(p + up + flat, -up, r, half)
+                    && support.y > 0.65
+                {
+                    p += flat + up * (1. - f) + V::Y * 0.003;
+                    floor = part;
+                    v.y = 0.;
+                    break;
+                }
+            }
+            p += d * t + n * 0.003;
+            left *= 1. - t;
+            if n.y > 0.65 {
+                floor = id;
+            }
+            v -= n * v.dot(n).min(0.);
+        }
+        (p - offset, v, floor)
+    }
+}
+fn sweep(b: &Body, s: &dyn Shape, p: V, d: V) -> Option<(f32, V)> {
+    let opts = ShapeCastOptions {
+        stop_at_penetration: false,
+        ..ShapeCastOptions::with_max_time_of_impact(1.)
+    };
+    let h = query::cast_shapes(
+        &b.pose,
+        V::ZERO,
+        b.shape.as_ref(),
+        &Pose::from_translation(p),
+        d,
+        s,
+        opts,
+    )
+    .ok()??;
+    Some((h.time_of_impact, b.pose.rotation * h.normal1))
+}
+
+fn bind(lua: &Lua, host: &Table) -> Result<()> {
+    let w = Rc::new(RefCell::new(World::default()));
+    let scene = w.clone();
+    host.set("upsert",lua.create_function(move |_,(id,cf,size,kind,solid):(u32,Ref<CFrame>,Ref<Vector3>,String,bool)|{
+    let b=Body::new(&cf,&size,&kind,solid)?;
+    scene.borrow_mut().change(id,Some(b)); Ok(())
+ })?)?;
+    let scene = w.clone();
+    host.set(
+        "remove",
+        lua.create_function(move |_, id: u32| {
+            scene.borrow_mut().change(id, None);
+            Ok(())
+        })?,
+    )?;
+    let scene = w.clone();
+    host.set(
+        "cast",
+        lua.create_function(move |lua, (p, d, r): (Ref<Vector3>, Ref<Vector3>, f32)| {
+            let hits = scene.borrow().ray(vec(&p), vec(&d), r);
+            let out = lua.create_table()?;
+            for (i, (id, t, n)) in hits.into_iter().enumerate() {
+                out.raw_set(3 * i + 1, id)?;
+                out.raw_set(3 * i + 2, t)?;
+                out.raw_set(3 * i + 3, lua_vec(n))?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    let scene = w.clone();
+    host.set(
+        "overlap",
+        lua.create_function(
+            move |_, (cf, size, kind): (Ref<CFrame>, Ref<Vector3>, String)| {
+                let probe = Body::new(&cf, &size, &kind, false)?;
+                let world = scene.borrow();
+                let mut list = world.nearby(&probe.bounds);
+                list.retain(|id| {
+                    let b = &world.parts[id];
+                    query::intersection_test(
+                        &probe.pose,
+                        probe.shape.as_ref(),
+                        &b.pose,
+                        b.shape.as_ref(),
+                    )
+                    .is_ok_and(|h| h.intersecting)
+                });
+                Ok(list)
+            },
+        )?,
+    )?;
+    let scene = w.clone();
+    host.set(
+        "step",
+        lua.create_function(
+            move |_, (p, v, dt, scale): (Ref<Vector3>, Ref<Vector3>, f32, f32)| {
+                let (p, v, id) = scene.borrow().step(vec(&p), vec(&v), dt, scale);
+                Ok((lua_vec(p), lua_vec(v), id))
+            },
+        )?,
+    )?;
+    host.set(
+        "path",
+        lua.create_function(
+            move |lua,
+                  (p, q, r, h, jump, spacing): (
+                Ref<Vector3>,
+                Ref<Vector3>,
+                f32,
+                f32,
+                bool,
+                f32,
+            )| {
+                if !(r > 0. && h > 0. && h <= 100. && r <= 100. && spacing > 0.) {
+                    return Err(Error::runtime("Invalid agent parameters"));
+                }
+                let route = w
+                    .borrow()
+                    .path(vec(&p), vec(&q), r, h.max(2. * r), jump, spacing);
+                let out = lua.create_table()?;
+                for (i, (at, hop)) in route.into_iter().enumerate() {
+                    let wp = lua.create_table()?;
+                    wp.set("Position", lua_vec(at))?;
+                    wp.set("jump", hop)?;
+                    out.raw_set(i + 1, wp)?;
+                }
+                Ok(out)
+            },
+        )?,
+    )?;
+    Ok(())
+}
+#[derive(Clone, Copy)]
+struct Agent {
+    radius: f32,
+    half: f32,
+    jump: bool,
+}
+impl Agent {
+    fn rise(self) -> f32 {
+        if self.jump { 5. } else { 1.5 }
+    }
+}
+
+// A bounded, lazy height graph. Probe only cells reached by this search.
+// Check swept clearance between nodes as well as the landing surface.
+impl World {
+    fn ground(&self, at: V, rise: f32, depth: f32) -> Option<V> {
+        let start = at + V::Y * (rise + 0.1);
+        let down = -V::Y * (rise + depth);
+        let mut best = None;
+        for id in self.nearby(&Aabb::new(start + down, start)) {
+            let b = &self.parts[&id];
+            if b.solid
+                && let Some(hit) =
+                    b.shape
+                        .cast_ray_and_get_normal(&b.pose, &Ray::new(start, down), 1., true)
+                && hit.normal.y > 0.64
+                && best.is_none_or(|t| t > hit.time_of_impact)
+            {
+                best = Some(hit.time_of_impact)
+            }
+        }
+        Some(start + down * best?)
+    }
+
+    fn endpoint(&self, at: V) -> Option<V> {
+        // Some callers supply a platform's position, which can sit just
+        // inside the supporting part. Project up only from *inside* a solid,
+        // never onto an unrelated floor or a ceiling above the endpoint.
+        let mut support = None;
+        for id in self.nearby(&Aabb::new(at, at)) {
+            let b = &self.parts[&id];
+            if !b.solid || !b.shape.contains_point(&b.pose, at) {
+                continue;
+            }
+            let ray = Ray::new(at + V::Y * 1.6, -V::Y);
+            let hit = b.shape.cast_ray_and_get_normal(&b.pose, &ray, 1.61, true)?;
+            if hit.normal.y < 0.64 || hit.time_of_impact < 0.099 {
+                return None;
+            }
+            let y = at.y + 1.6 - hit.time_of_impact;
+            support = Some(support.map_or(y, |prev: f32| prev.max(y)));
+        }
+        support
+            .map(|y| at.with_y(y))
+            .or_else(|| self.ground(at, 0.5, 40.))
+    }
+
+    fn surface(&self, at: V, r: f32, height: f32, rise: f32) -> Option<V> {
+        let floor = self.ground(at, rise, 12.)?;
+        self.stance(floor, r, height)
+    }
+
+    fn stance(&self, floor: V, r: f32, height: f32) -> Option<V> {
+        // A vertical ray hits the centre of a ramp. A capsule at that
+        // height can still clip the uphill face, or an adjacent stair tread.
+        // Solve for contact from above, within a single walking step.
+        let half = height * 0.5;
+        let capsule = Capsule::new_y(half - r, r);
+        let center = floor + V::Y * (half + 0.06);
+        let fits = |pos| {
+            let pose = Pose::from_translation(pos);
+            self.nearby(&capsule.compute_aabb(&pose))
+                .into_iter()
+                .all(|id| {
+                    let b = &self.parts[&id];
+                    !b.solid
+                        || query::intersection_test(&pose, &capsule, &b.pose, b.shape.as_ref())
+                            .is_ok_and(|hit| !hit.intersecting)
+                })
+        };
+        if fits(center) {
+            return Some(floor);
+        }
+        let lift = V::Y * 1.5;
+        if !fits(center + lift) {
+            return None;
+        }
+        let (t, n, _) = self.motion(center + lift, -lift, r, half)?;
+        if n.y < 0.64 {
+            return None;
+        }
+        let raised = floor + lift * (1. - t) + V::Y * 0.06;
+        fits(raised + V::Y * (half + 0.06)).then_some(raised)
+    }
+    // For a point too close to an obstacle to stand on, consider
+    // supported approach points all around it, not only along the last
+    // grid edge. The line of sight check keeps walls between rooms solid.
+    fn approaches(&self, target: V, r: f32, h: f32) -> Vec<V> {
+        if let Some(pt) = self.stance(target, r, h) {
+            return vec![pt];
+        }
+        let mut out = vec![];
+        let chest = V::Y * (h * 0.5);
+        let center = target + chest;
+        // A ledge near the target can be higher than a walking step.
+        // Allow a supported point on its lip if the target remains visible.
+        let reach = (h * 0.5).clamp(1.5, 4.);
+        for k in 0..16 {
+            let (x, z) = (k as f32 * std::f32::consts::TAU / 16.).sin_cos();
+            for scale in [0.5, 0.8, 1.] {
+                let pos = target + V::new(x, 0., z) * ((r + 0.5) * scale);
+                if let Some(foot) = self
+                    .surface(pos, r, h, 1.5)
+                    .filter(|foot| (foot.y - target.y).abs() <= reach)
+                    .or_else(|| self.surface(pos, r, h, reach))
+                    && (foot.y - target.y).abs() <= reach
+                    && !self
+                        .ray(foot + chest, center - (foot + chest), 0.)
+                        .iter()
+                        .any(|(id, _, _)| self.parts[id].solid)
+                {
+                    out.push(foot);
+                    break;
+                }
+            }
+        }
+        out
+    }
+    fn path(&self, from: V, to: V, r: f32, h: f32, jump: bool, spacing: f32) -> Vec<(V, bool)> {
+        if !from.is_finite() || !to.is_finite() || from.distance(to) > 3000.0 {
+            return vec![];
+        }
+        // Project endpoints independently of the maximum drop between steps.
+        // In particular a jumping character can ask for a route to another
+        // airborne character. Never treat empty air as a walkable surface.
+        let Some(start) = self.endpoint(from) else {
+            return vec![];
+        };
+        let Some(goal) = self.endpoint(to) else {
+            return vec![];
+        };
+        // A root may be closer to a wall than the requested agent radius.
+        // Start at the nearest visible, supported stance instead of sweeping
+        // the capsule out of an initial penetration through a wall.
+        let Some(start) = self.approaches(start, r, h).into_iter().min_by(|a, b| {
+            a.distance_squared(start)
+                .total_cmp(&b.distance_squared(start))
+        }) else {
+            return vec![];
+        };
+        let goals = self.approaches(goal, r, h);
+        if goals.is_empty() {
+            return vec![];
+        }
+        let step = spacing.clamp(1., 4.);
+        let route = self.grid_path((from, start), (goal, &goals), r, h, jump, (step, spacing));
+        if route.is_empty() && step > 2. {
+            // The coarse lattice may straddle a narrow doorway. Retry at
+            // half the grid spacing with the same capsule and search budget.
+            self.grid_path(
+                (from, start),
+                (goal, &goals),
+                r,
+                h,
+                jump,
+                (step * 0.5, spacing),
+            )
+        } else {
+            route
+        }
+    }
+    // Some(true) marks a jump, Some(false) a walk. An invalid transition
+    // must be rejected both during expansion and on the final off-grid edge.
+    fn transition(&self, a: V, b: V, agent: Agent, skipped_cell: bool) -> Option<bool> {
+        let dy = b.y - a.y;
+        if dy > agent.rise() + 0.001 || dy < -12. {
+            return None;
+        }
+        let travel = (b - a).with_y(0.);
+        let offset = V::Y * (agent.half + 0.08);
+        let blocked = |pos: V, delta: V| {
+            self.motion(pos + offset, delta, agent.radius, agent.half)
+                .is_some()
+        };
+        let top = a.y.max(b.y);
+        // Sweep vertically too, so a drop can't pass through a bridge deck.
+        let low = if dy > 0. { a } else { b };
+        if (dy.abs() > 0.001 && blocked(low, V::Y * dy.abs())) || blocked(a.with_y(top), travel) {
+            return None;
+        }
+        // Swept clearance alone allows walking across empty air. Check
+        // for support between landings, including on the last edge.
+        let hop = skipped_cell
+            || dy > 1.5
+            || (dy.abs() <= 1.5
+                && travel.length_squared() > 1.
+                && [0.5, 0.25, 0.75]
+                    .into_iter()
+                    .any(|t| self.ground(a + (b - a) * t, 1.5, 1.6).is_none()));
+        if hop {
+            if !agent.jump {
+                return None;
+            }
+            // Approximate the jump envelope with an upper sweep. Check
+            // headroom above takeoff and landing as well as over the gap.
+            let apex = top.max(a.y + 2.);
+            if apex > top
+                && (blocked(a.with_y(top), V::Y * (apex - top))
+                    || blocked(b.with_y(top), V::Y * (apex - top))
+                    || blocked(a.with_y(apex), travel))
+            {
+                return None;
+            }
+        }
+        Some(hop)
+    }
+    fn grid_path(
+        &self,
+        (from, start): (V, V),
+        (to, goals): (V, &[V]),
+        r: f32,
+        h: f32,
+        jump: bool,
+        (step, spacing): (f32, f32),
+    ) -> Vec<(V, bool)> {
+        let agent = Agent {
+            radius: r,
+            half: h * 0.5,
+            jump,
+        };
+        let rise = agent.rise();
+        let horiz = V::new(1., 0., 1.);
+        let origin = start * horiz;
+        let dist = |a: V| ((to - a) * horiz).length();
+
+        // Two floors can share the same horizontal cell. Quantize the
+        // support height to absorb small differences in ray intersections.
+        let layer = |y: f32| (y * 4.).round() as i32;
+        let root = (0, 0, layer(start.y));
+        let mut nodes = HashMap::from([(root, (start, root, 0i32, false))]);
+        let mut open = BinaryHeap::from([Reverse((0, 0, root))]);
+        let mut samples = HashMap::new();
+        let half = h * 0.5;
+        while let Some(Reverse((_, cost, cell))) = open.pop() {
+            let (here, _, g, _) = nodes[&cell];
+            if cost != g {
+                continue;
+            }
+            let end = if dist(here) <= step * 1.45 + r + 0.5 {
+                goals
+                    .iter()
+                    .copied()
+                    .filter(|pt| ((*pt - here) * horiz).length() <= step * 1.45)
+                    .filter_map(|pt| self.transition(here, pt, agent, false).map(|hop| (pt, hop)))
+                    .min_by(|a, b| {
+                        let score = |pt: V| (pt - here).length() + dist(pt);
+                        score(a.0).total_cmp(&score(b.0))
+                    })
+            } else {
+                None
+            };
+            if let Some((last, hop)) = end {
+                let mut rev = if last.distance_squared(here) > 1e-6 || cell == root {
+                    vec![(last + V::Y * half, hop)]
+                } else {
+                    vec![]
+                };
+                let mut c = cell;
+                while c != root {
+                    let (pt, prev, _, hop) = nodes[&c];
+                    rev.push((pt + V::Y * half, hop));
+                    c = prev;
+                }
+                if (origin - from * horiz).length_squared() > 0.001 {
+                    rev.push((start + V::Y * half, false));
+                }
+                rev.push((from, false));
+                rev.reverse();
+                // The search resolution is independent of waypoint spacing.
+                // Collapse straight level runs only. Keep every turn, ledge
+                // and jump so the simplified route stays on the tested path.
+                if spacing <= step || rev.len() < 3 {
+                    return rev;
+                }
+                let mut path = vec![rev[0]];
+                for segment in rev.windows(3) {
+                    let [(a, _), (b, hop), (c, next_hop)] = segment else {
+                        unreachable!()
+                    };
+                    let anchor = path.last().unwrap().0;
+                    let ab = *b - *a;
+                    let bc = *c - *b;
+                    if *hop
+                        || *next_hop
+                        || ab.y.abs() > 0.01
+                        || bc.y.abs() > 0.01
+                        || ab.dot(bc) <= 0.
+                        || ab.cross(bc).length_squared() > 1e-6
+                        || anchor.distance(*c) > spacing
+                    {
+                        path.push((*b, *hop));
+                    }
+                }
+                path.push(*rev.last().unwrap());
+                return path;
+            }
+            if samples.len() > 4500 {
+                break;
+            }
+            for dx in -1i32..=1 {
+                for dz in -1i32..=1 {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let edge = if dx * dz == 0 { 100 } else { 141 };
+                    // A short jump can span more than one fine grid cell.
+                    // Only look past a void or drop. A normal landing, even
+                    // an obstructed one, ends this direction's search.
+                    let range = if jump {
+                        (6. / (step * edge as f32 / 100.)).floor() as i32
+                    } else {
+                        1
+                    };
+                    for stride in 1..=range {
+                        let x = cell.0 + dx * stride;
+                        let z = cell.1 + dz * stride;
+                        let at = origin + V::new(x as f32 * step, here.y, z as f32 * step);
+                        let sample = samples
+                            .entry((x, z, layer(here.y)))
+                            .or_insert_with(|| self.surface(at, r, h, rise));
+                        let Some(next) = *sample else { continue };
+                        let drop = here.y - next.y > 1.5;
+                        if stride > 1 && drop {
+                            continue;
+                        }
+                        let key = (x, z, layer(next.y));
+                        let score = cost + stride * edge;
+                        if nodes.get(&key).is_none_or(|v| v.2 > score)
+                            && let Some(hop) = self.transition(here, next, agent, stride > 1)
+                        {
+                            let new_cost = score + if hop { 40 } else { 0 };
+                            if nodes.get(&key).is_none_or(|v| v.2 > new_cost) {
+                                nodes.insert(key, (next, cell, new_cost, hop));
+                                open.push(Reverse((
+                                    new_cost + (dist(next) * 100. / step) as i32,
+                                    new_cost,
+                                    key,
+                                )));
+                            }
+                        }
+                        if !drop {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        vec![]
+    }
+}

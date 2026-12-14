@@ -1,6 +1,8 @@
 mod capture;
 mod mcp;
 mod native;
+mod physics;
+mod random;
 mod runtime;
 mod supervisor;
 
@@ -24,6 +26,33 @@ struct Args {
     /// Rojo project to build once, or an existing .rbxl/.rbxlx
     #[arg(short, long, global = true, conflicts_with = "empty")]
     project: Option<PathBuf>,
+    /// Trusted offline models for InsertService, named by asset ID (.rbxm or .rbxmx)
+    #[arg(long, global = true)]
+    assets: Option<PathBuf>,
+    /// Maximum Luau heap per worker, in MiB (native allocations are separate)
+    #[arg(long,global=true,default_value_t=256,value_parser=clap::value_parser!(u32).range(32..=2048))]
+    heap_mib: u32,
+    /// Use standalone Luau globals for file tests written for the Luau CLI
+    #[arg(long, conflicts_with_all=["project","check","capture"])]
+    plain: bool,
+    /// Start enabled Workspace and ServerScriptService server scripts before each test
+    #[arg(long, conflicts_with_all=["plain","check","empty"])]
+    boot: bool,
+    /// Start a saved game, join players and run their client scripts (defaults to 10 virtual seconds)
+    #[arg(long, conflicts_with_all=["boot","plain","check","empty"])]
+    play: bool,
+    /// Advance the virtual clock before starting scripts to exercise startup assumptions
+    #[arg(long,requires="play",default_value_t=0,value_parser=clap::value_parser!(u32).range(0..=86400))]
+    warmup: u32,
+    /// Join simulated players without starting client scripts
+    #[arg(long, requires = "play")]
+    server_only: bool,
+    /// Fail Play on warnings, pending child waits or recorded compatibility limits
+    #[arg(long, requires = "play")]
+    strict: bool,
+    /// Treat warnings from game or test code as test failures
+    #[arg(long)]
+    fail_on_warn: bool,
     /// Skip automatic default.project.json detection
     #[arg(long, global = true)]
     empty: bool,
@@ -31,7 +60,7 @@ struct Args {
     #[arg(long, conflicts_with_all=["empty","eval","paths"])]
     check: bool,
     /// Run an inline Luau test
-    #[arg(short, long, conflicts_with = "paths")]
+    #[arg(short, long, allow_hyphen_values = true, conflicts_with = "paths")]
     eval: Option<String>,
     /// Maximum workers for this invocation (8 shared slots)
     #[arg(short, long, default_value_t=4, value_parser=clap::value_parser!(u32).range(1..=8))]
@@ -137,21 +166,67 @@ fn discover(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn select_project(dir: &Path) -> Result<PathBuf> {
+    let default = dir.join("default.project.json");
+    if default.is_file() {
+        return Ok(default);
+    }
+    let mut choices = vec![];
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with('.')
+            && entry.file_type()?.is_file()
+            && [".project.json", ".rbxl", ".rbxlx"]
+                .iter()
+                .any(|e| name.ends_with(e))
+        {
+            choices.push(entry.path());
+        }
+    }
+    choices.sort();
+    ensure!(
+        !choices.is_empty(),
+        "No project in {}. Save a local .rbxl or .rbxlx from Studio, or use -p path/to/default.project.json",
+        dir.display()
+    );
+    ensure!(
+        choices.len() == 1,
+        "Multiple projects in {}. Select one with -p: {:?}",
+        dir.display(),
+        choices
+    );
+    Ok(choices.remove(0))
+}
+
 fn prepare(args: &Args, temp: &Path) -> Result<Option<PathBuf>> {
     let default = Path::new("default.project.json");
     let Some(project) = args
         .project
         .as_deref()
-        .or_else(|| (!args.empty && default.is_file()).then_some(default))
+        .or_else(|| (args.play || args.check).then_some(Path::new(".")))
+        .or_else(|| (!args.empty && !args.plain && default.is_file()).then_some(default))
     else {
         return Ok(None);
+    };
+    let resolved;
+    let project = if project.is_dir() {
+        resolved = select_project(project)?;
+        resolved.as_path()
+    } else {
+        project
     };
     ensure!(
         project.is_file(),
         "Project not found: {}",
         project.display()
     );
-    match project.extension().and_then(|e| e.to_str()) {
+    match project
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("rbxl" | "rbxlx") => Ok(Some(project.into())),
         Some("json") => {
             let place = temp.join("snapshot.rbxl");
@@ -171,6 +246,8 @@ fn run(args: &Args) -> Result<bool> {
     let mut files = Vec::new();
     if args.check {
         files.push("<check>".into());
+    } else if (args.boot || args.play) && args.paths.is_empty() && args.eval.is_none() {
+        files.push("<boot>".into());
     } else if args.eval.is_some() {
         files.push("<eval>".into());
     } else if args.paths.is_empty() {
@@ -242,11 +319,40 @@ fn run(args: &Args) -> Result<bool> {
                 .arg(args.simulate_outage.to_string())
                 .arg("--datastore-budget")
                 .arg(args.datastore_budget.to_string());
+            command.arg("--heap-mib").arg(args.heap_mib.to_string());
+            if let Some(root) = &args.assets {
+                command.arg("--assets").arg(root);
+            }
+            let report = temp.path().join(format!("simulation-{i}.json"));
+            if args.play {
+                command
+                    .arg("--play")
+                    .arg("--warmup")
+                    .arg(args.warmup.to_string())
+                    .env("RBX_PLAY_REPORT", &report);
+                if args.strict {
+                    command.arg("--strict");
+                }
+                if args.server_only {
+                    command.arg("--server-only");
+                }
+            }
+            if args.boot {
+                command.arg("--boot");
+            }
+            if args.fail_on_warn {
+                command.arg("--fail-on-warn");
+            }
+            if args.plain {
+                command.arg("--plain");
+            }
             if let Some(p) = &place {
                 command.arg("--project").arg(p);
             }
             if args.check {
                 command.arg("--check");
+            } else if name == "<boot>" {
+                command.arg("--eval").arg("return true");
             } else if let Some(source) = &args.eval {
                 command.arg("--eval").arg(source);
             } else {
@@ -258,6 +364,20 @@ fn run(args: &Args) -> Result<bool> {
             let log = output.unwrap_or_else(|err| format!("{err:#}"));
             let ms = begun.elapsed().as_millis();
             let mut row = json!({"test":name,"seed":seed,"passed":ok,"ms":ms,"log":log});
+            if args.play {
+                if let Some(status) = fs::read(&report)
+                    .ok()
+                    .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+                {
+                    row["simulation"] = status;
+                } else if ok {
+                    row["passed"] = json!(false);
+                    row["log"] = json!("Play session finished without a simulation report");
+                }
+                if name == "<boot>" {
+                    row["test"] = json!("<play>");
+                }
+            }
             if let Some(job) = recording {
                 match job.publish() {
                     Ok(file) => row["capture"] = json!({"mode":args.capture,"path":file}),
@@ -313,22 +433,50 @@ fn run(args: &Args) -> Result<bool> {
 }
 
 fn main() -> ExitCode {
-    let args = Args::parse();
-    let result = if args.command.is_some() && args.capture != capture::Mode::Off {
-        Err(anyhow::anyhow!(
-            "Use --capture with a test. For MCP use set_capture."
-        ))
-    } else if let Some(Mode::Replay { input, output, yaw }) = &args.command {
-        capture::replay(input, output, *yaw).map(|_| true)
-    } else if let Some(Mode::Native(opts)) = &args.command {
-        native::run(&args, opts).map(|_| true)
-    } else if args.command.is_some() {
-        mcp::serve(&args).map(|_| true)
-    } else if args.worker || args.session_worker {
-        runtime::run(&args).map(|_| true)
-    } else {
-        run(&args)
-    };
+    use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if (args.play || matches!(args.command, Some(Mode::Mcp)))
+        && matches.value_source("timeout") == Some(ValueSource::DefaultValue)
+    {
+        args.timeout = 120;
+    }
+    if args.play && !args.worker {
+        if args.project.is_none()
+            && args.paths.first().is_some_and(|p| {
+                let s = p.to_string_lossy().to_ascii_lowercase();
+                s.ends_with(".rbxl") || s.ends_with(".rbxlx") || s.ends_with(".project.json")
+            })
+        {
+            args.project = Some(args.paths.remove(0));
+        }
+        if matches.value_source("duration") == Some(ValueSource::DefaultValue)
+            && args.eval.is_none()
+            && args.paths.is_empty()
+        {
+            args.duration = 10;
+        }
+    }
+    let result =
+        if args.command.is_some() && (args.boot || args.play || args.plain || args.fail_on_warn) {
+            Err(anyhow::anyhow!(
+                "Test options cannot be used with a subcommand"
+            ))
+        } else if args.command.is_some() && args.capture != capture::Mode::Off {
+            Err(anyhow::anyhow!(
+                "Use --capture with a test. For MCP use set_capture."
+            ))
+        } else if let Some(Mode::Replay { input, output, yaw }) = &args.command {
+            capture::replay(input, output, *yaw).map(|_| true)
+        } else if let Some(Mode::Native(opts)) = &args.command {
+            native::run(&args, opts).map(|_| true)
+        } else if args.command.is_some() {
+            mcp::serve(&args).map(|_| true)
+        } else if args.worker || args.session_worker {
+            runtime::run(&args).map(|_| true)
+        } else {
+            run(&args)
+        };
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,

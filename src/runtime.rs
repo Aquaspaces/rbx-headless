@@ -10,6 +10,34 @@ use std::{
     path::Path,
 };
 
+// Only numeric model files in the configured directory are exposed to Luau.
+// No path supplied by game code is ever opened.
+pub fn local_models(root: &Path) -> Result<std::collections::BTreeMap<u64, std::path::PathBuf>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(root)
+        .with_context(|| format!("Reading offline assets at {}", root.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("rbxm" | "rbxmx")
+            )
+            && let Some(id) = path
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            ensure!(
+                files.insert(id, path).is_none(),
+                "Two models for asset {id}"
+            );
+        }
+    }
+    Ok(files)
+}
+
 pub fn run(args: &super::Args) -> Result<()> {
     let game = if let Some(path) = &args.project {
         Document::from_bytes(fs::read(path)?, DocumentKind::Place)?.into_data_model_instance()?
@@ -17,7 +45,7 @@ pub fn run(args: &super::Args) -> Result<()> {
         Instance::new_orphaned("DataModel")
     };
     let lua = Lua::new();
-    lua.set_memory_limit(256 * 1024 * 1024)
+    lua.set_memory_limit(args.heap_mib as usize * 1024 * 1024)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     if args.check {
         return check(&lua, game);
@@ -102,6 +130,17 @@ pub fn run(args: &super::Args) -> Result<()> {
     let result = init
         .call::<()>((source, name))
         .map_err(|e| anyhow::anyhow!("{e}"));
+    if args.play
+        && let Ok(report) = host.get::<Function>("report")
+    {
+        let summary = host
+            .get::<Function>("status")
+            .and_then(|f| f.call::<String>(()))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        report
+            .call::<()>(summary)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     if let Some(recorder) = capture
         && let Err(e) = recorder.finish()
     {
@@ -150,6 +189,16 @@ fn check(lua: &Lua, game: Instance) -> Result<()> {
 
 fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<(Function, Table)> {
     let globals = lua.globals();
+    let plain = if args.plain {
+        let scope = lua.create_table()?;
+        for pair in globals.clone().pairs::<String, Value>() {
+            let (k, v) = pair?;
+            scope.set(k, v)?;
+        }
+        Some(scope)
+    } else {
+        None
+    };
     for item in lune_roblox::module(lua.clone())?.pairs::<String, Value>() {
         let (name, value) = item?;
         globals.set(name, value)?;
@@ -164,6 +213,43 @@ fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<(Fu
         })?,
     )?;
     let host = lua.create_table()?;
+    if let Some(root) = &args.assets {
+        let files = local_models(root).map_err(Error::external)?;
+        host.set(
+            "localModel",
+            lua.create_function(move |lua, id: u64| {
+                let Some(path) = files.get(&id) else {
+                    return Ok(None);
+                };
+                let items = Document::from_bytes(fs::read(path)?, DocumentKind::Model)
+                    .and_then(Document::into_instance_array)
+                    .map_err(Error::external)?;
+                let out = lua.create_table()?;
+                for (i, item) in items.into_iter().enumerate() {
+                    out.raw_set(i + 1, instance_to_lua(lua, item)?)?;
+                }
+                Ok(Some(out))
+            })?,
+        )?;
+    }
+    host.set("plain", plain)?;
+    host.set("boot", args.boot)?;
+    host.set("play", args.play)?;
+    host.set("warmup", args.warmup)?;
+    host.set("serverOnly", args.server_only)?;
+    if args.play
+        && let Some(path) = std::env::var_os("RBX_PLAY_REPORT")
+    {
+        host.set(
+            "report",
+            lua.create_function(move |_, data: String| {
+                fs::write(&path, data)?;
+                Ok(())
+            })?,
+        )?;
+    }
+    host.set("failOnWarn", args.fail_on_warn || args.strict)?;
+    host.set("strict", args.strict)?;
     host.set("session", args.session_worker)?;
     if args.session_worker {
         let epoch = std::env::var("RBX_SESSION_TIME")
@@ -299,6 +385,20 @@ fn initialize(lua: &Lua, game: Instance, args: &super::Args) -> mlua::Result<(Fu
         .load(include_str!("agent.luau"))
         .set_name("@agent")
         .eval()?;
+    crate::random::install(lua, &host)?;
+    crate::physics::install(lua, &host)?;
+    host.set(
+        "services",
+        lua.load(include_str!("services.luau"))
+            .set_name("@services")
+            .eval::<Function>()?,
+    )?;
+    host.set(
+        "voxels",
+        lua.load(include_str!("voxels.luau"))
+            .set_name("@voxels")
+            .eval::<Function>()?,
+    )?;
     let init = lua
         .load(include_str!("server.luau"))
         .set_name("@server")

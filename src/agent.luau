@@ -29,8 +29,19 @@ return function(host, headless, compile, run, sleep, clock)
 		return tostring(v)
 	end
 	local function dispatch(op, a)
-		if op == "start_server" then
+		if op == "start_server" and not a.play then
 			return { seed = host.seed }
+		end
+		if op == "play_session" or op == "start_server" then
+			headless.play(a.players or 1, a.serverOnly)
+			sleep(a.seconds or 10)
+			return headless.status()
+		end
+		if op == "start_scripts" then
+			return headless.boot()
+		end
+		if op == "simulation_status" then
+			return headless.status()
 		end
 		if op == "spawn_player" then
 			return headless.join(a.userId, a.name)
@@ -88,6 +99,7 @@ return function(host, headless, compile, run, sleep, clock)
 		run(function()
 			result = dispatch(request.tool, request.args)
 			headless.sync()
+			host.checks()
 		end)
 		return host.encode({
 			log = host.takeLog(),

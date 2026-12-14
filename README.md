@@ -1,6 +1,6 @@
 ![rbx-headless by Intelfy](docs/banner.svg)
 
-**[v0.4.0](CHANGELOG.md)** · [CI runs](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml) · [MIT](LICENSE)
+**[v0.6.1](CHANGELOG.md)** · [CI runs](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml) · [MIT](LICENSE)
 
 **Run Roblox Luau tests from your terminal without opening Studio.** Test a purchase from 100 simulated clients, force a save to fail, or let a coding agent inspect a running session. Each test gets a fresh process, Luau VM, and in-memory DataStore.
 
@@ -10,10 +10,10 @@
 
 Install [stable Rust](https://rustup.rs/) and a C++ toolchain. On macOS use Xcode Command Line Tools, on Ubuntu use `build-essential`, and on Windows use Visual Studio Build Tools with the C++ workload.
 
-Clone with an account that has access to the repository. These commands use the [GitHub CLI](https://cli.github.com/). If you already have a checkout, start at the Cargo command from its root.
+Clone the repository with Git. If you have a checkout already, start at the Cargo command from its root.
 
 ```sh
-gh repo clone Intelfy-Co/rbx-headless
+git clone https://github.com/Intelfy-Co/rbx-headless.git
 cd rbx-headless
 cargo install --locked --path .
 rbx-headless --version
@@ -22,14 +22,32 @@ rbx-headless --empty --clients 4 -e "assert(#game.Players:GetPlayers() == 4)"
 
 A successful smoke test ends with `1/1 passed`. The binary embeds Luau and the [Lune Roblox data model](https://github.com/lune-org/lune). No Roblox login or Studio installation is required.
 
+### Play a saved place
+
+Save a local copy from Studio. In its folder, run this command against a trusted game.
+
+```sh
+rbx-headless --play "My Game.rbxl" --players 2 --json
+```
+
+For a single .rbxl or .rbxlx file, or a Rojo project directory, use `rbx-headless --play --players 2 --json` in that directory. No plugin or test harness is needed for startup. The server runs first, then players join and client scripts start in separate environments. Add `--server-only` to isolate the server. Use `--strict` to fail on recorded limitations, warnings and unresolved child waits.
+
+[Play guide and troubleshooting](docs/play.md) · [Working multiplayer example](examples/play) · [One-call MCP startup](docs/mcp.md#play-a-game)
+
+A startup pass means the simulation reached its time limit without an uncaught error. Review `simulation.limits` and check game-specific behavior with assertions. The local simulator approximates engine APIs. It cannot validate every Studio project or supply missing cloud assets.
+
 ### Run the examples
 
 ```sh
 rbx-headless --empty --clients 100 examples/multiplayer.test.luau
 rbx-headless --empty examples/datastore.test.luau
+rbx-headless --empty examples/navigation.test.luau
+rbx-headless --empty examples/jump.test.luau
 ```
 
 The [multiplayer test](examples/multiplayer.test.luau) checks that each player receives a private inventory update and a shared broadcast. The [save test](examples/datastore.test.luau) verifies that a balance survives an outage, failed updates, and throttling. A virtual clock lets a minute of retry logic run without a minute of waiting.
+
+The [navigation example](examples/navigation.test.luau) walks a simulated character around a wall. The [jump example](examples/jump.test.luau) follows a path onto a raised platform and verifies the landing. See the [simulation limits](docs/simulation.md) before relying on routes in a live game.
 
 ### Load a Rojo project
 
@@ -41,6 +59,16 @@ rbx-headless -p examples/shop/default.project.json --clients 4 examples/shop/che
 ```
 
 Each customer starts with 10 coins, buys an apple for 4, then tries to buy an 8-coin melon. The test fails if the second purchase succeeds or changes the balance.
+
+## Run server scripts and movement tests
+
+From a trusted game checkout with a default Rojo project, boot the server, run 60 virtual seconds and fail on warnings.
+
+```sh
+rbx-headless --boot --players 1 --duration 60 --timeout 90 --fail-on-warn --json
+```
+
+Read the simulation summary before relying on a passing startup test. Add assertions for the behavior your game needs.
 
 ## Add a test to your game
 
@@ -91,12 +119,11 @@ rbx-headless --empty --capture render examples/conveyor.test.luau
 
 ## For coding agents
 
-The [rbx-headless skill](skills/rbx-headless/SKILL.md) keeps capture off unless requested. Copy `skills/rbx-headless` to `~/.codex/skills/rbx-headless` or `$HOME\.codex\skills\rbx-headless` in PowerShell. Start a fresh chat and use `$rbx-headless`. With Python 3.9+ and authenticated GitHub CLI access, the skill checks the private main branch once per task and asks before installing changes. Offline tests continue without the check. The CLI itself never checks for updates.
+The [rbx-headless skill](skills/rbx-headless/SKILL.md) keeps capture off unless requested. Copy `skills/rbx-headless` to `~/.codex/skills/rbx-headless` or `$HOME\.codex\skills\rbx-headless` in PowerShell. Start a fresh chat and use `$rbx-headless`. With Python 3.9+ and authenticated GitHub CLI access, the skill checks the main branch once per task and asks before installing changes. Offline tests continue without the check. The CLI itself never checks for updates.
 
 For persistent sessions, [set_capture](docs/mcp.md#record-a-session) can switch between off, replay and render.
 
-
-Run `rbx-headless mcp --empty` through an MCP client, or replace `--empty` with `--project /absolute/path/to/default.project.json`. The local stdio server exposes 14 tools. An agent can join players, run Luau as one client, simulate a remote call, then restore a snapshot and try a different outcome. [Configure an agent and try a session](docs/mcp.md).
+Run `rbx-headless mcp --empty` through an MCP client, or replace `--empty` with `--project /absolute/path/to/default.project.json`. The local stdio server exposes 16 tools. An agent can join players, run Luau as one client, simulate a remote call, then restore a snapshot and try a different outcome. [Configure an agent and try a session](docs/mcp.md).
 
 ## Performance
 
@@ -108,9 +135,9 @@ In [five paired launches with v0.2.0](benchmarks/README.md) on an Apple M4 Pro, 
 | --- | --- |
 | Module logic, server rules, save retries | Live service quotas, real purchases and persistence |
 | Player joins, remote calls, client-specific state | Full replication, streaming and network timing |
-| Scheduled tasks and simulated Heartbeat | Physics, terrain, native rendering and device input |
+| Scheduled tasks, movement, obstacle queries and route tests | Exact physics, terrain, native rendering and device input |
 
-Scripts start explicitly. Clients share a virtual clock and run cooperatively inside a test worker. Separate workers run in parallel. Test projects and agent commands must be trusted. [Read the runtime limits](docs/guide.md#runtime-behavior).
+Use `--play` for the player lifecycle, `--boot` for the older server-only startup order or start scripts explicitly. Clients share a virtual clock and run cooperatively inside a test worker. Separate workers run in parallel. Test projects and agent commands must be trusted. [Read the runtime limits](docs/guide.md#runtime-behavior).
 
 ## License
 

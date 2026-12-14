@@ -30,6 +30,28 @@ args = ["mcp", "--project", "/absolute/path/to/default.project.json"]
 
 Keep this server local to trusted agents and trusted places. It executes supplied Luau. Relative file imports are disabled in MCP sessions. Only modules inside the pinned place can be required. Client isolation models game behavior and is not a security boundary.
 
+## Play a game
+
+Launch `rbx-headless mcp -p /absolute/path/to/game.rbxl` or supply a directory. For local models add `--assets /absolute/path/to/models`. Pass these arguments to `start_server` to start a game in one call.
+
+```json
+{"play":true,"players":2,"seconds":10,"seed":7}
+```
+
+Use the returned session ID in later calls. Review `value.scripts`, `value.clientScripts`, `value.waiting`, `value.warnings`, `value.limits` and `value.missingAssets`. Use `inspect_instance` or `execute_luau` to test actual outcomes. Include a userId for a client view. Use `stop_server` when done. An action failure can discard its worker, which is rebuilt from prior successful actions. Always check `isError`.
+
+For fixtures, start with `{"players":0}`, set up local data via `execute_luau`, then call `play_session` with the returned session ID, players and seconds. Supply `serverOnly:true` for server-only tests. See the [Play guide](play.md) for compatibility limits.
+
+## Run a project after an edit
+
+1. Start a session with `start_server`. Each new session builds or copies the configured project. Existing sessions keep their previous source.
+2. If needed, install a local fixture with `execute_luau` before calling `start_scripts`. This starts eligible server scripts once and returns their paths. Check that your entry point appears.
+3. Call `advance_time` with a short interval. Read `simulation_status` for virtual time, players, started scripts, warnings, analytics count and physics counters. Read each action’s log for warning text. Use `inspect_instance` to verify game-specific properties.
+4. Save a named snapshot, take an action and inspect the result. Restore the snapshot to try a second action with the same initial inputs. Restore replays the command history and can reject divergent output.
+5. Stop the session with `stop_server` and start another after changing project files.
+
+See the [simulation guide](simulation.md) for supported APIs and fidelity limits.
+
 ## First session
 
 Call the following tools in order, substituting the ID returned by `start_server`. A fresh connection assigns `server-1` first. The second call creates a server RemoteFunction. The third runs a client request against it.
@@ -53,7 +75,8 @@ Expect the first remote call to return 24. The attempted save returns false and 
 
 | Tool | Additional arguments and behavior |
 | --- | --- |
-| `start_server` | Optional `players` and `seed`, both default to 1. Pins a fresh place build. |
+| `start_server` | Optional `players` and `seed`, both default to 1. With `play:true`, also accepts `seconds` and `serverOnly`. Pins a fresh place build. |
+| `play_session` | Fresh zero-player session. Accepts `players`, `seconds` and `serverOnly`. |
 | `list_servers` | Returns the active session IDs. |
 | `stop_server` | Discards the worker and snapshots. To test shutdown handlers first run `headless.close()` and advance time. |
 | `spawn_player` | Positive integer `userId` and optional `name`. |
@@ -70,7 +93,7 @@ Expect the first remote call to return 24. The attempted save returns false and 
 
 ## Lifecycle and limits
 
-Each agent should launch its own stdio connection for concurrent work. Requests on one connection run sequentially. Up to eight sessions can be held per connection, each backed by a separate process. The eight shared worker slots are held only during active work. The default worker command timeout is 15 wall seconds. Set `--timeout` when launching the server to change it. Closing stdin ends the connection and cleans up its workers.
+Each agent should launch its own stdio connection for concurrent work. Requests on one connection run sequentially. Up to eight sessions can be held per connection, each backed by a separate process. The eight shared worker slots are held only during active work. The default worker command timeout is 120 wall seconds. Set `--timeout` when launching the server to change it. Closing stdin ends the connection and cleans up its workers.
 
 Scripts and LocalScripts start explicitly. Server changes sync to active clients after each command. The session retains its original place, simulation seed and initial timestamp. Use a new session to pick up source edits.
 

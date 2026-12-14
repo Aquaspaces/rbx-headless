@@ -1,4 +1,4 @@
-"""Read-only comparison against the private release branch. No install command."""
+"""Read-only comparison against the main branch. No install command."""
 import hashlib
 import json
 import os
