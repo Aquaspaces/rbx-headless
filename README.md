@@ -1,8 +1,6 @@
 ![rbx-headless by Intelfy](docs/banner.svg)
 
-[![CI](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml/badge.svg)](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml)
-[![License MIT](https://img.shields.io/badge/license-MIT-216d5c)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.2.0-42556d)](CHANGELOG.md)
+**[v0.2.0](CHANGELOG.md)** · [CI runs](https://github.com/Intelfy-Co/rbx-headless/actions/workflows/ci.yml) · [MIT](LICENSE)
 
 **Run Roblox Luau tests from your terminal without opening Studio.** Test a purchase from 100 simulated clients, force a save to fail, or let a coding agent inspect a running session. Each test gets a fresh process, Luau VM, and in-memory DataStore.
 
@@ -12,8 +10,12 @@
 
 Install [stable Rust](https://rustup.rs/) and a C++ toolchain. On macOS use Xcode Command Line Tools, on Ubuntu use `build-essential`, and on Windows use Visual Studio Build Tools with the C++ workload.
 
+Clone with an account that has access to the repository. These commands use the [GitHub CLI](https://cli.github.com/). If you already have a checkout, start at the Cargo command from its root.
+
 ```sh
-cargo install --locked --git https://github.com/Intelfy-Co/rbx-headless.git --tag v0.2.0
+gh repo clone Intelfy-Co/rbx-headless
+cd rbx-headless
+cargo install --locked --path .
 rbx-headless --version
 rbx-headless --empty --clients 4 -e "assert(#game.Players:GetPlayers() == 4)"
 ```
@@ -23,8 +25,6 @@ A successful smoke test ends with `1/1 passed`. The binary embeds Luau and the [
 ### Run the examples
 
 ```sh
-git clone https://github.com/Intelfy-Co/rbx-headless.git
-cd rbx-headless
 rbx-headless --empty --clients 100 examples/multiplayer.test.luau
 rbx-headless --empty examples/datastore.test.luau
 ```

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 · First public release
+## 0.2.0 · Initial release
 
 - Run Luau assertions from files, directories or inline snippets. Load a Rojo project or a prebuilt place.
 - Run isolated workers in parallel with seeds, timeouts, virtual time and JSON results.

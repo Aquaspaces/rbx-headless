@@ -336,7 +336,7 @@ fn clients_run_concurrently_and_background_errors_fail() {
 }
 
 #[test]
-fn public_shop_example() {
+fn bundled_shop_example() {
     let project = "examples/shop/default.project.json";
     run(&["--project", project, "--check"], 0);
     let result = run(
