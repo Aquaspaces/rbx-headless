@@ -417,6 +417,9 @@ return function(host, env, world, heartbeat, signal)
 		else
 			removed[o] = {}
 		end
+		-- GetDescendants() snapshots can still contain removed children.
+		removed[o].Name = o.Name
+		removed[o].ClassName = o.ClassName
 		signals[o] = nil
 		drop(o)
 	end
@@ -459,6 +462,51 @@ return function(host, env, world, heartbeat, signal)
 		listening = true
 		return event(o, "DescendantAdded")
 	end)
+	local function characterPlayer(character)
+		if not character or not character:IsA("Model") then
+			return nil
+		end
+		local gameRoot = character:FindFirstAncestorOfClass("DataModel")
+		if gameRoot then
+			return gameRoot:GetService("Players"):GetPlayerFromCharacter(character)
+		end
+	end
+
+	local function toolMoved(tool, from, to)
+		if tool.RequiresHandle then
+			local handle = tool:FindFirstChild("Handle")
+			if not handle or not handle:IsA("BasePart") then
+				return
+			end
+		end
+		if characterPlayer(from) then
+			send(tool, "Unequipped")
+		end
+		local player = characterPlayer(to)
+		if player and signals[tool] and signals[tool].Equipped then
+			send(tool, "Equipped", player:GetMouse())
+		end
+	end
+
+	method("Humanoid", "UnequipTools", function(h)
+		local character = h.Parent
+		local player = characterPlayer(character)
+		local backpack = player and player:FindFirstChildOfClass("Backpack")
+		if backpack then
+			for _, child in character:GetChildren() do
+				if child:IsA("Tool") then
+					child.Parent = backpack
+				end
+			end
+		end
+	end)
+	method("Humanoid", "EquipTool", function(h, tool)
+		assert(typeof(tool) == "Instance" and tool:IsA("Tool"), "EquipTool expects a Tool")
+		assert(h.Parent and h.Parent:IsA("Model"), "Humanoid needs a character")
+		h:UnequipTools()
+		tool.Parent = h.Parent
+	end)
+
 	local function reparent(o, v)
 		if v and signals[v] and signals[v].ChildAdded then
 			signals[v].ChildAdded:fire(o)
@@ -628,6 +676,9 @@ return function(host, env, world, heartbeat, signal)
 			end
 			send(obj, "AncestryChanged", obj, v)
 			reparent(obj, v)
+			if obj.ClassName == "Tool" and obj.Parent == v then
+				toolMoved(obj, oldParent, v)
+			end
 		elseif active and tracked[k] and isPart(obj) then
 			mark(obj)
 		end
@@ -741,8 +792,13 @@ return function(host, env, world, heartbeat, signal)
 		end)
 	end
 	method("Animator", "LoadAnimation", function(_, animation)
-		local t = { IsPlaying = false, Animation = animation }
-		function t:Play()
+		local t = { IsPlaying = false, Animation = animation, Speed = 1 }
+		function t:AdjustSpeed(speed)
+			assert(speed == nil or type(speed) == "number", "Expected animation speed")
+			self.Speed = speed or 1
+		end
+		function t:Play(_, _, speed)
+			self:AdjustSpeed(speed)
 			self.IsPlaying = true
 		end
 		function t:Stop()

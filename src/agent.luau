@@ -79,7 +79,7 @@ return function(host, headless, compile, run, sleep, clock)
 			if remote:IsA("RemoteFunction") then
 				return remote:InvokeServer(table.unpack(args))
 			end
-			assert(remote:IsA("RemoteEvent"), "Expected a RemoteEvent or RemoteFunction")
+			assert(remote:IsA("BaseRemoteEvent"), "Expected a remote event or RemoteFunction")
 			remote:FireServer(table.unpack(args))
 			return true
 		end

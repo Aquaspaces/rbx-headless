@@ -1,6 +1,6 @@
 -- Wait for tasks started by the test itself. Background loops started by game
 -- modules (such as autosave) run only while the test is alive.
-return function()
+return function(host)
 	local now, frame = 0, 1 / 60
 	local task, queue, cancelled = {}, {}, setmetatable({}, { __mode = "k" })
 	local failure
@@ -73,12 +73,25 @@ return function()
 		return sleep(math.max(frame, seconds or 0))
 	end
 
+	-- A worker has one VM. Keep callback timing and connection lifetimes,
+	-- but report serial execution so --strict cannot certify parallel code.
+	function task.synchronize()
+		host.limit("serialParallelLuau")
+	end
+	task.desynchronize = task.synchronize
+
+	local signalTypes = setmetatable({}, { __mode = "k" })
+	function host.typeof(value)
+		return if type(value) == "table" then signalTypes[value] or "table" else typeof(value)
+	end
 	local function signal()
 		local listeners = {}
 		local event = {}
+		signalTypes[event] = "RBXScriptSignal"
 		function event:Connect(fn)
 			assert(type(fn) == "function", "Connect expects a function")
 			local c = { Connected = true, callback = fn, owner = current }
+			signalTypes[c] = "RBXScriptConnection"
 			function c:Disconnect()
 				self.Connected = false
 				local index = table.find(listeners, self)
@@ -88,6 +101,11 @@ return function()
 			end
 			table.insert(listeners, c)
 			return c
+		end
+		function event:ConnectParallel(fn)
+			local connection = self:Connect(fn)
+			host.limit("serialParallelLuau")
+			return connection
 		end
 		function event:Once(fn)
 			local c

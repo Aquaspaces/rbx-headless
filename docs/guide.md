@@ -104,6 +104,41 @@ See [server boot and spatial simulation](simulation.md) for `--boot`, `--plain`,
 
 See [optional scene capture](capture.md) for replay recording and offscreen video.
 
+## Place compatibility
+
+Place scripts resolve `require("./Sibling")` from the script's parent. Use `../` to move up, `@self/` for children of the script and `@game/` for the current server or client DataModel. Lookup is immediate and stays inside that tree. String and instance references share the same per-context cache. Modules must return exactly one value, which may be nil or false. Test files retain their filesystem resolver.
+
+For a scenario that needs fixtures at startup, use `--players 0` without `--play` and start the game from the test.
+
+```luau
+headless.playerInfo = { [1] = { LocaleId = "fr-fr", AccountAge = 30 } }
+headless.descriptions = { [1] = Instance.new("HumanoidDescription") }
+headless.passes = { [1] = { [100] = true }, [2] = {} }
+headless.badges = { [1] = {}, [2] = {} }
+headless.chatDisabled = { [2] = true }
+headless.broadcastFilters = { ["sample"] = "######" }
+headless.play(2, true)
+```
+
+- Player metadata also accepts `FollowUserId` and `MembershipType`. The server defaults to a public session. Set `headless.privateServerId`, `headless.privateServerOwnerId` and `headless.placeVersion` to change the reported values.
+- Keys in `headless.roles` and `headless.ranks` have the form `"userId:groupId"`. For badge and game pass ownership, an empty user record means no items owned. An absent record raises an offline error. Badge awards modify the local record. Inspect `headless.kicks` for user IDs and messages after deferred disconnection.
+- Avatar lookups clone a supplied HumanoidDescription, including fixture emote lists. TextChannel membership tracks joins requested by the server and removes departing players. Broadcast filtering requires an explicit input-to-output fixture. Missing filters and descriptions raise errors and record limits. No live filtering, moderation or account lookup occurs.
+- Set `headless.reducedMotion`, `headless.preferredTransparency` and `headless.topbarInset` (a Rect) to exercise UI branches. Defaults are false, 1 and an empty bar spanning the viewport.
+- `headless.preloaded` maps image and sound IDs to booleans for IsLoaded and PreloadAsync. Sound lengths also count as loaded audio. No content is downloaded.
+- Tool equipment moves tools between character and backpack. A tool that requires a missing handle still moves but skips equipment events. Grip physics and native input remain outside the simulator. Animation tracks record play state and speed only.
+- `DateTime.now()` follows virtual time. The timestamp helpers cover Unix seconds, milliseconds, UTC calendar parts and ISO strings ending in Z. They expose UnixTimestamp and UnixTimestampMillis. Local formatting and time zones are outside this subset. Profiling markers do no timing work.
+- CurrentPhysicalProperties uses custom properties or material defaults. Mass is still a box estimate. ServerRestartScheduled is a synthetic signal. No restarts happen automatically.
+
+### What strict mode reports
+
+| Limit | What the test exercised |
+| --- | --- |
+| `serialParallelLuau` | ConnectParallel and synchronization calls use the serial scheduler. Actor isolation, thread safety and races still require Studio. |
+| `losslessUnreliableDelivery` | UnreliableRemoteEvent uses the local event transport. It delivers messages without loss, reordering or payload limits. |
+| `streamingDisabled` | PersistentLoaded fires after initial client scripts start. Stream requests complete locally. Focus changes are recorded for `headless.hasReplicationFocus(player, part)`. The public tree remains fully loaded. |
+| `reservedAttribute` | The engine-owned attribute could not be copied to a client service. |
+| `missingPassOwnership`, `missingBadgeOwnership`, `missingBroadcastFilter`, `missingAvatarDescription` | A lookup lacked a fixture, even if game code caught the error. |
+
 ## Troubleshooting
 
 | Symptom | What to check |

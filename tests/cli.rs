@@ -17,6 +17,374 @@ fn run(args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn place_module_paths_and_return_values() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local ok,err = pcall(function() return game.NoSuchMember end)
+assert(not ok and type(err) == "string" and err:find("NoSuchMember"))
+local token = {}
+assert(select(2,pcall(error,token)) == token)
+assert(select('#',pcall(function() return nil,1,nil end)) == 4)
+local root = game:GetService("ReplicatedStorage")
+local function module(parent, name, source)
+    local m = Instance.new("ModuleScript")
+    m.Name, m.Source, m.Parent = name, source, parent
+    return m
+end
+local v = module(root, "Value", "return { world = game }")
+local group = Instance.new("Folder")
+group.Name, group.Parent = "Group", root
+local entry = module(group, "Entry", [=[
+    local v = require("../Value")
+    assert(v == require("@game/ReplicatedStorage/Value") and v.world == game)
+    assert(v == require("./Sibling") and v == require("@self/Child"))
+    assert(v == require(script.Parent.Parent.Value))
+    assert(not pcall(require,"./Missing"))
+    assert(not pcall(require,"../../../../outside"))
+    assert(not pcall(require,"@game/ReplicatedStorage/Group"))
+    assert(not pcall(require,"bare"))
+    return v
+]=])
+module(entry,"Child","return require('../../Value')")
+module(group,"Sibling","return require('../Value')")
+assert(require(v) == require(entry))
+local m = module(group,"Types","script:SetAttribute('loaded',true) return nil")
+assert(select('#',require(m)) == 1 and m:GetAttribute("loaded"))
+m.Source = "error('not cached')"
+assert(require(m) == nil)
+assert(require(module(group,"False","return false")) == false)
+assert(not pcall(require,module(group,"Zero","return")))
+assert(not pcall(require,module(group,"Two","return 1,2")))
+assert(not pcall(require,module(group,"Cycle","return require('./Cycle')")))
+headless.runClients([[
+    local v = require(game.ReplicatedStorage.Group.Entry)
+    assert(v.world == game and v.seen == nil)
+    v.seen = true
+]])
+assert(require(v).seen == nil)
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn tool_swap_events_and_handle_rules() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "0",
+            "-e",
+            r#"
+local script = Instance.new("Script")
+script.Source = "return"
+script.Parent = game:GetService("ServerScriptService")
+headless.play(1,true)
+local p = game.Players.Player1
+local h, bag = p.Character.Humanoid, p.Backpack
+local a,b = Instance.new("Tool"),Instance.new("Tool")
+a.RequiresHandle = false
+a.Parent,b.Parent = bag,bag
+local events = {}
+a.Equipped:Connect(function(mouse)
+    assert(mouse == p:GetMouse())
+    table.insert(events,"on")
+end)
+a.Unequipped:Connect(function() table.insert(events,"off") end)
+b.Equipped:Connect(function() table.insert(events,"b") end)
+h:EquipTool(a)
+assert(a.Parent == p.Character and events[1] == "on")
+assert(not pcall(function() h:EquipTool(bag) end) and a.Parent == p.Character)
+h:EquipTool(b)
+assert(a.Parent == bag and b.Parent == p.Character and table.concat(events) == "onoff")
+h:UnequipTools()
+local handle = Instance.new("Part")
+handle.Name, handle.Parent = "Handle", b
+h:EquipTool(b)
+assert(events[3] == "b")
+h:UnequipTools()
+h:UnequipTools()
+assert(b.Parent == bag)
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn persistent_loaded_follows_initial_client_scripts() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "0",
+            "-e",
+            r#"
+local s = Instance.new("LocalScript")
+s.Source = [[
+    workspace.PersistentLoaded:Once(function()
+        game.Players.LocalPlayer:RequestStreamAroundAsync(Vector3.zero)
+        workspace:SetAttribute("Ready", true)
+    end)
+]]
+s.Parent = game:GetService("ReplicatedFirst")
+headless.play(1,false)
+task.wait()
+assert(headless.clientGame(game.Players.Player1).Workspace:GetAttribute("Ready"))
+assert(headless.limits.streamingDisabled)
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn parallel_callbacks_are_marked_serial() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local e = Instance.new("BindableEvent")
+local n = 0
+local c = e.Event:ConnectParallel(function(x)
+    task.synchronize()
+    n += x
+    task.desynchronize()
+end)
+assert(typeof(c)=="RBXScriptConnection" and typeof(e.Event)=="RBXScriptSignal")
+assert(typeof({})=="table" and typeof(e)=="Instance")
+e:Fire(7)
+c:Disconnect()
+e:Fire(5)
+assert(n == 7 and not c.Connected and headless.limits.serialParallelLuau)
+assert(not pcall(function() e.Event:ConnectParallel(false) end))
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn animation_and_removed_part_state() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local track = Instance.new("Animator"):LoadAnimation(Instance.new("Animation"))
+track:Play(0, 1, 2)
+assert(track.IsPlaying and track.Speed == 2)
+track:AdjustSpeed(0)
+assert(track.IsPlaying and track.Speed == 0)
+track:Stop()
+assert(not track.IsPlaying)
+local root = Instance.new("Folder")
+local child = Instance.new("Folder")
+child.Name, child.Parent = "Child", root
+local snapshot = root:GetDescendants()
+root:Destroy()
+assert(snapshot[1].Name == "Child" and snapshot[1].ClassName == "Folder" and snapshot[1].Parent == nil)
+assert(not pcall(function() child.Parent = workspace end))
+local part = Instance.new("Part")
+assert(part.CurrentPhysicalProperties.Density == PhysicalProperties.new(part.Material).Density)
+part.CustomPhysicalProperties = PhysicalProperties.new(3, .5, .1)
+assert(part.CurrentPhysicalProperties.Density == 3)
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn utc_clock_and_device_defaults() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local t = DateTime.fromIsoDate("2024-02-29T00:00:00.125Z")
+assert(t.UnixTimestampMillis == 1709164800125)
+assert(DateTime.fromUniversalTime(2024,2,29).UnixTimestamp == t.UnixTimestamp)
+assert(DateTime.fromIsoDate("2023-02-29T00:00:00Z") == nil)
+assert(DateTime.fromIsoDate("bad") == nil)
+local start = DateTime.now().UnixTimestampMillis
+task.wait(.25)
+assert(DateTime.now().UnixTimestampMillis == start+250)
+assert(DateTime.fromUnixTimestamp(1).UnixTimestampMillis == 1000)
+assert(game.PlaceVersion == 0 and game.PrivateServerOwnerId == 0 and game.PrivateServerId == "")
+local img = Instance.new("ImageLabel")
+img.Image = "rbxassetid://123"
+assert(not img.IsLoaded)
+headless.preloaded = {[img.Image]=true}
+local ready
+game:GetService("ContentProvider"):PreloadAsync({img},function(id,status)
+    ready = id == img.Image and status == Enum.AssetFetchStatus.Success
+end)
+assert(ready and img.IsLoaded)
+headless.topbarInset = Rect.new(0,0,800,36)
+headless.playerInfo = {[1]={LocaleId="fr-fr", AccountAge=30}}
+assert(game.Players.Player1.AccountAge == 30 and game.Players.Player2.AccountAge == 0)
+headless.runClients([[
+    debug.profilebegin("sample")
+    local gui = game:GetService("GuiService")
+    assert(gui.ReducedMotionEnabled == false and gui.TopbarInset.Height == 36)
+    local p = game.Players.LocalPlayer
+    assert(gui:GetGuiInset().Y == 36 and gui.PreferredTransparency == 1)
+    assert(p.LocaleId == (if p.UserId == 1 then "fr-fr" else "en-us"))
+    assert(DateTime.now().UnixTimestamp == os.time())
+    debug.profileend()
+]])
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn offline_pass_and_badge_ownership() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local ms = game:GetService("MarketplaceService")
+assert(not pcall(ms.UserOwnsGamePassAsync, ms, 1, 10))
+headless.passes = {[1] = {[10] = true}, [2] = {}}
+assert(ms:UserOwnsGamePassAsync(1,10) and not ms:UserOwnsGamePassAsync(2,10))
+local badges = game:GetService("BadgeService")
+headless.badges = {[1]={}, [2]={}}
+assert(not badges:UserHasBadgeAsync(1,10))
+assert(badges:AwardBadgeAsync(1,10) and not badges:AwardBadge(1,10))
+assert(badges:UserHasBadgeAsync(1,10) and not badges:UserHasBadgeAsync(2,10))
+assert(not pcall(badges.AwardBadgeAsync,badges,3,10))
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn avatar_group_and_streaming_fixtures() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local fired = false
+game.ServerRestartScheduled:Once(function() fired = true end)
+game.ServerRestartScheduled:fire()
+assert(fired)
+local ch = Instance.new("TextChannel")
+local p = game.Players.Player1
+local players = game.Players
+assert(not pcall(players.GetHumanoidDescriptionFromUserId, players, 1))
+assert(headless.limits.missingAvatarDescription == 1)
+headless.descriptions = {[1]=Instance.new("HumanoidDescription")}
+headless.descriptions[1]:SetEmotes({Wave={7}})
+headless.descriptions[1]:SetEquippedEmotes({"Wave"})
+local d = players:GetHumanoidDescriptionFromUserIdAsync(1)
+assert(d:GetEquippedEmotes()[1]=="Wave")
+d:GetEmotes().Wave[1] = 99
+assert(d:GetEmotes().Wave[1]==7)
+assert(p:GetRoleInGroupAsync(9) == "Guest")
+headless.ranks = {["1:9"]=12}
+headless.roles = {["1:9"]="Tester"}
+assert(p:GetRoleInGroup(9) == "Tester" and p:GetRankInGroupAsync(9) == 12)
+assert(d ~= headless.descriptions[1] and d:IsA("HumanoidDescription"))
+local part = Instance.new("Part")
+part.Parent = workspace
+p:AddReplicationFocus(part)
+assert(headless.hasReplicationFocus(p,part) and not headless.hasReplicationFocus(game.Players.Player2,part))
+p:RemoveReplicationFocus(part)
+assert(not headless.hasReplicationFocus(p,part) and headless.limits.streamingDisabled)
+assert(not pcall(function() p:AddReplicationFocus(ch) end))
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn channel_membership_and_filter_fixtures() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local p = game.Players.Player1
+local ch = Instance.new("TextChannel")
+ch.Parent = game:GetService("TextChatService")
+local s,added = ch:AddUserAsync(p.UserId)
+assert(added and s.UserId == p.UserId and s.CanSend)
+local existing,again = ch:AddUserAsync(p.UserId)
+assert(s == existing and not again)
+headless.chatDisabled = {[2]=true}
+assert(not ch:AddUserAsync(2) and not ch:AddUserAsync(100))
+local chat = game:GetService("Chat")
+assert(not pcall(chat.FilterStringForBroadcast,chat,"hello",p))
+assert(headless.limits.missingBroadcastFilter == 1)
+headless.broadcastFilters = {hello='#####'}
+assert(chat:FilterStringForBroadcast("hello",p)=='#####')
+p:Kick("bye")
+task.wait()
+assert(headless.kicks[1].message == "bye" and p.Parent == nil)
+assert(#ch:GetChildren() == 0)
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
+fn unreliable_events_reach_the_intended_client() {
+    run(
+        &[
+            "--empty",
+            "--players",
+            "2",
+            "-e",
+            r#"
+local r=Instance.new("UnreliableRemoteEvent")
+r.Parent=game:GetService("ReplicatedStorage")
+r.OnServerEvent:Connect(function(p,id)
+    assert(p.UserId==id)
+    r:FireClient(p,id)
+end)
+headless.runClients([[
+    local r=game.ReplicatedStorage.UnreliableRemoteEvent
+    local id=game.Players.LocalPlayer.UserId
+    local seen
+    r.OnClientEvent:Connect(function(x) seen=x end)
+    r:FireServer(id)
+    assert(seen==id)
+]])
+assert(headless.limits.losslessUnreliableDelivery==4)
+"#,
+        ],
+        0,
+    );
+}
+
+#[test]
 fn parallel_workers_have_private_state_and_stable_reports() {
     let r = run(
         &[
