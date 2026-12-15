@@ -17,6 +17,8 @@ return function(host, env, heartbeat, signal)
 				"PromptButtonHoldBegan",
 				"PromptButtonHoldEnded",
 			},
+			Workspace = { "PersistentLoaded" },
+			DataModel = { "ServerRestartScheduled" },
 			TextChatCommand = { "Triggered" },
 			TeleportService = { "TeleportInitFailed", "LocalPlayerArrivedFromTeleport" },
 			Instance = {
@@ -159,6 +161,28 @@ return function(host, env, heartbeat, signal)
 	method("BasePart", "PivotTo", function(p, cf)
 		p.CFrame = cf * p.PivotOffset:Inverse()
 	end)
+	-- Track requests for assertions. All public instances remain replicated.
+	local foci = setmetatable({}, { __mode = "k" })
+	local function focus(player, part, add)
+		assert(player.Parent == game:GetService("Players"), "Expected a connected server player")
+		assert(typeof(part) == "Instance" and part:IsA("BasePart"), "Expected a BasePart")
+		host.limit("streamingDisabled")
+		foci[player] = foci[player] or setmetatable({}, { __mode = "k" })
+		foci[player][part] = if add then true else nil
+	end
+	method("Player", "RequestStreamAroundAsync", function(_, position)
+		assert(typeof(position) == "Vector3", "Expected a Vector3")
+		host.limit("streamingDisabled")
+	end)
+	method("Player", "AddReplicationFocus", function(player, part)
+		focus(player, part, true)
+	end)
+	method("Player", "RemoveReplicationFocus", function(player, part)
+		focus(player, part, false)
+	end)
+	function headless.hasReplicationFocus(player, part)
+		return foci[player] ~= nil and foci[player][part] == true
+	end
 	method("Player", "IsFriendsWith", function(p, id)
 		return (headless.friends or {})[p.UserId .. ":" .. id] == true
 	end)
@@ -168,6 +192,51 @@ return function(host, env, heartbeat, signal)
 	method("Player", "IsInGroup", function(p, id)
 		return p:GetRankInGroup(id) > 0
 	end)
+	method("Player", "GetRankInGroupAsync", function(p, id)
+		return p:GetRankInGroup(id)
+	end)
+	local function role(p, id)
+		local name = (headless.roles or {})[p.UserId .. ":" .. id]
+		return name or (if p:IsInGroup(id) then "Member" else "Guest")
+	end
+	method("Player", "GetRoleInGroup", role)
+	method("Player", "GetRoleInGroupAsync", role)
+
+	local function copyEmotes(values)
+		local copy = {}
+		for key, value in values do
+			copy[key] = if type(value) == "table" then table.clone(value) else value
+		end
+		return copy
+	end
+	local emoteData = {}
+	for _, key in { "Emotes", "EquippedEmotes" } do
+		local records = setmetatable({}, { __mode = "k" })
+		emoteData[key] = records
+		method("HumanoidDescription", "Get" .. key, function(object)
+			return copyEmotes(records[object] or {})
+		end)
+		method("HumanoidDescription", "Set" .. key, function(object, values)
+			records[object] = copyEmotes(values)
+		end)
+	end
+	local function description(_, id)
+		local fixture = headless.descriptions and headless.descriptions[id]
+		if not fixture then
+			host.limit("missingAvatarDescription")
+			error("Offline avatar description unavailable", 2)
+		end
+		assert(typeof(fixture) == "Instance" and fixture:IsA("HumanoidDescription"), "Expected a HumanoidDescription")
+		local clone = fixture:Clone()
+		for _, records in emoteData do
+			if records[fixture] then
+				records[clone] = copyEmotes(records[fixture])
+			end
+		end
+		return clone
+	end
+	method("Players", "GetHumanoidDescriptionFromUserId", description)
+	method("Players", "GetHumanoidDescriptionFromUserIdAsync", description)
 	method("Players", "GetNameFromUserIdAsync", function(ps, id)
 		return assert(ps:GetPlayerByUserId(id), "Offline user unavailable").Name
 	end)
@@ -211,8 +280,45 @@ return function(host, env, heartbeat, signal)
 	method("ReplicatedFirst", "RemoveDefaultLoadingScreen", function(self)
 		self:SetAttribute("LoadingScreenRemoved", true)
 	end)
+	method("TextChannel", "AddUserAsync", function(channel, id)
+		assert(channel:FindFirstAncestorOfClass("DataModel") == game, "AddUserAsync requires a server channel")
+		local players = game:GetService("Players")
+		local player = players:GetPlayerByUserId(id)
+		if not player or (headless.chatDisabled or {})[id] then
+			return nil, false
+		end
+		for _, child in channel:GetChildren() do
+			if child:IsA("TextSource") and child.UserId == id then
+				return child, false
+			end
+		end
+		local source = Instance.new("TextSource")
+		source.Name = player.Name
+		source.UserId = id
+		source.CanSend = true
+		source.Parent = channel
+		local connection = players.PlayerRemoving:Connect(function(leaving)
+			if leaving == player then
+				source:Destroy()
+			end
+		end)
+		source.Destroying:Once(function()
+			connection:Disconnect()
+		end)
+		return source, true
+	end)
+	method("Chat", "FilterStringForBroadcast", function(_, text, player)
+		assert(type(text) == "string" and typeof(player) == "Instance" and player:IsA("Player"), "Expected text and Player")
+		local result = (headless.broadcastFilters or {})[text]
+		if type(result) ~= "string" then
+			host.limit("missingBroadcastFilter")
+			error("Missing offline broadcast filter fixture", 2)
+		end
+		return result
+	end)
 	method("GuiService", "GetGuiInset", function()
-		return Vector2.zero, Vector2.zero
+		local inset = headless.topbarInset
+		return if inset then Vector2.new(0, inset.Max.Y) else Vector2.zero, Vector2.zero
 	end)
 	local core = {}
 	method("StarterGui", "SetCoreGuiEnabled", function(s, key, value)
@@ -274,9 +380,49 @@ return function(host, env, heartbeat, signal)
 			return true
 		end
 	end
+	local function contentId(item)
+		if typeof(item) == "Instance" then
+			if item:IsA("ImageLabel") or item:IsA("ImageButton") then
+				return item.Image
+			elseif item:IsA("Sound") then
+				return item.SoundId
+			end
+		end
+		return tostring(item)
+	end
+	local function loaded(item, id)
+		if headless.preloaded and headless.preloaded[id] ~= nil then
+			return headless.preloaded[id] == true
+		end
+		return typeof(item) == "Instance" and item:IsA("Sound") and headless.soundLengths ~= nil
+			and headless.soundLengths[id] ~= nil
+	end
+	local playerDefaults = { AccountAge = 0, FollowUserId = 0, MembershipType = Enum.MembershipType.None, LocaleId = "en-us" }
 	function host.default(obj, k)
 		if overrides[obj] and overrides[obj][k] ~= nil then
 			return overrides[obj][k]
+		end
+		if k == "PlaceVersion" and obj.ClassName == "DataModel" then
+			return headless.placeVersion or 0
+		end
+		if k == "PrivateServerOwnerId" and obj.ClassName == "DataModel" then
+			return headless.privateServerOwnerId or 0
+		end
+		if k == "PrivateServerId" and obj.ClassName == "DataModel" then
+			return headless.privateServerId or ""
+		end
+		if playerDefaults[k] ~= nil and obj.ClassName == "Player" then
+			local info = headless.playerInfo and headless.playerInfo[obj.UserId]
+			return if info and info[k] ~= nil then info[k] else playerDefaults[k]
+		end
+		if k == "PreferredTransparency" and obj.ClassName == "GuiService" then
+			return headless.preferredTransparency or 1
+		end
+		if k == "ReducedMotionEnabled" and obj.ClassName == "GuiService" then
+			return headless.reducedMotion == true
+		end
+		if k == "TopbarInset" and obj.ClassName == "GuiService" then
+			return headless.topbarInset or Rect.new(0, 0, (headless.viewport or Vector2.new(1280, 720)).X, 0)
 		end
 		if k == "MenuIsOpen" and obj.ClassName == "GuiService" then
 			return false
@@ -290,6 +436,9 @@ return function(host, env, heartbeat, signal)
 		if k == "FloorMaterial" and obj.ClassName == "Humanoid" then
 			return Enum.Material.Air
 		end
+		if k == "IsLoaded" and (obj:IsA("ImageLabel") or obj:IsA("ImageButton") or obj:IsA("Sound")) then
+			return loaded(obj, contentId(obj))
+		end
 		if k == "TimeLength" and obj.ClassName == "Sound" then
 			local seconds = (headless.soundLengths or {})[obj.SoundId]
 			if not seconds then
@@ -300,9 +449,12 @@ return function(host, env, heartbeat, signal)
 		if k == "IsPlaying" and obj.ClassName == "Sound" then
 			return obj.Playing
 		end
+		if k == "CurrentPhysicalProperties" and obj:IsA("BasePart") then
+			return obj.CustomPhysicalProperties or PhysicalProperties.new(obj.Material)
+		end
 		if (k == "AssemblyMass" or k == "Mass") and obj:IsA("BasePart") then
 			host.limit("estimatedMass")
-			return obj.Size.X * obj.Size.Y * obj.Size.Z * 0.7
+			return obj.Size.X * obj.Size.Y * obj.Size.Z * obj.CurrentPhysicalProperties.Density
 		end
 		if k == "AssemblyCenterOfMass" and obj:IsA("BasePart") then
 			host.limit("estimatedMass")
@@ -357,6 +509,33 @@ return function(host, env, heartbeat, signal)
 		end
 		return table.clone(value)
 	end
+	local function ownership(records, userId, itemId, limit)
+		assert(type(userId) == "number" and type(itemId) == "number", "Expected user and item ids")
+		local owned = records and records[userId]
+		if not owned then
+			host.limit(limit)
+			error(limit .. ": no fixture for user " .. userId, 2)
+		end
+		return owned
+	end
+	method("MarketplaceService", "UserOwnsGamePassAsync", function(_, userId, id)
+		return ownership(headless.passes, userId, id, "missingPassOwnership")[id] == true
+	end)
+	method("BadgeService", "UserHasBadgeAsync", function(_, userId, id)
+		return ownership(headless.badges, userId, id, "missingBadgeOwnership")[id] == true
+	end)
+	local function awardBadge(service, userId, id)
+		assert(service.Parent == game, "Badges can only be granted by the server")
+		assert(game:GetService("Players"):GetPlayerByUserId(userId), "Player is not connected")
+		local owned = ownership(headless.badges, userId, id, "missingBadgeOwnership")
+		if owned[id] then
+			return false
+		end
+		owned[id] = true
+		return true
+	end
+	method("BadgeService", "AwardBadgeAsync", awardBadge)
+	method("BadgeService", "AwardBadge", awardBadge)
 	method("MarketplaceService", "GetProductInfo", product)
 	method("MarketplaceService", "GetProductInfoAsync", product)
 	local pressed = {}
@@ -384,8 +563,8 @@ return function(host, env, heartbeat, signal)
 	end
 	method("ContentProvider", "PreloadAsync", function(_, objects, callback)
 		for _, item in objects do
-			local id = tostring(item)
-			local ready = (headless.preloaded or {})[id]
+			local id = contentId(item)
+			local ready = loaded(item, id)
 			if not ready then
 				host.limit("unavailableContent")
 			end

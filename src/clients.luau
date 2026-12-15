@@ -97,8 +97,13 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 			end
 		end
 		for key, value in attrs do
-			if value ~= last[key] then
-				replica:SetAttribute(key, value)
+			-- Clones already carry built-in attributes that scripts cannot write.
+			if value ~= last[key] and replica:GetAttribute(key) ~= value then
+				if key:sub(1, 3) == "RBX" then
+					host.limit("reservedAttribute")
+				else
+					replica:SetAttribute(key, value)
+				end
 			end
 		end
 		c.attributes[original] = attrs
@@ -232,6 +237,10 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 			_G = {},
 			shared = {},
 			os = table.clone(shared.os),
+			pcall = shared.pcall,
+			typeof = shared.typeof,
+			DateTime = shared.DateTime,
+			debug = table.clone(shared.debug),
 			time = shared.time,
 			tick = shared.tick,
 			elapsedTime = shared.time,
@@ -267,6 +276,23 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 			end
 		end
 	end
+	headless.kicks = {}
+	host.method("Player", "Kick", function(player, message)
+		local c = clientOf(player)
+		if c then
+			assert(c.forward[c.player] == player, "Clients may only kick their local player")
+			player = c.player
+		end
+		if player.Parent ~= players then
+			return
+		end
+		table.insert(headless.kicks, { userId = player.UserId, message = message or "" })
+		task.defer(function()
+			if player.Parent == players then
+				headless.leave(player)
+			end
+		end)
+	end)
 	function headless.disconnect(player)
 		local c = clients[player]
 		if c then
@@ -421,6 +447,13 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		camera.Parent = world
 		world.CurrentCamera = camera
 		startCopies(c)
+		-- Clients receive the whole tree before the first virtual frame.
+		task.defer(function()
+			if not c.gone and world.PersistentLoaded:active() then
+				host.limit("streamingDisabled")
+				world.PersistentLoaded:fire()
+			end
+		end)
 	end
 	-- Keep property writes incremental. A respawn needs the full character
 	-- remapping pass. Ordinary world edits only touch their changed subtrees.
@@ -574,28 +607,36 @@ return function(host, headless, compile, shared, task, testTask, within, signal,
 		end
 		return sendArgs(c.forward, ...)
 	end
-	eventProperty("RemoteEvent", "OnServerEvent")
-	eventProperty("RemoteEvent", "OnClientEvent")
+	eventProperty("BaseRemoteEvent", "OnServerEvent")
+	eventProperty("BaseRemoteEvent", "OnClientEvent")
 	callbackProperty("RemoteFunction", "OnServerInvoke")
 	callbackProperty("RemoteFunction", "OnClientInvoke")
+	local function noteDelivery(remote)
+		if remote:IsA("UnreliableRemoteEvent") then
+			host.limit("losslessUnreliableDelivery")
+		end
+	end
 	function headless.send(player, remote, ...)
 		assert(player.Parent == players and not clientOf(remote), "Invalid sender or remote")
+		noteDelivery(remote)
 		remote.OnServerEvent:fire(player, sendArgs(nil, ...))
 	end
-	host.method("RemoteEvent", "FireServer", function(self, ...)
+	host.method("BaseRemoteEvent", "FireServer", function(self, ...)
 		local c = assert(clientOf(self), "FireServer requires a connected client")
 		local remote = assert(c.reverse[self], "Remote is not replicated")
+		noteDelivery(remote)
 		remote.OnServerEvent:fire(c.player, sendArgs(c.reverse, ...))
 	end)
-	host.method("RemoteEvent", "FireClient", function(self, player, ...)
+	host.method("BaseRemoteEvent", "FireClient", function(self, player, ...)
 		assert(not clientOf(self) and player.Parent == players, "Invalid server or player")
+		noteDelivery(self)
 		table.insert(headless.messages, { remote = self, player = player, args = transfer(table.pack(...)) })
 		local c = clients[player]
 		if c and c.forward[self] then
 			c.forward[self].OnClientEvent:fire(clientArgs(c, ...))
 		end
 	end)
-	host.method("RemoteEvent", "FireAllClients", function(self, ...)
+	host.method("BaseRemoteEvent", "FireAllClients", function(self, ...)
 		for _, player in players:GetPlayers() do
 			self:FireClient(player, ...)
 		end

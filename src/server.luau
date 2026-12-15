@@ -1,6 +1,6 @@
 local host, scheduler, setupStores, setupClients, agent = ...
 local method, property = host.method, host.property
-local task, signal, heartbeat, run, clock, testTask, sleep, within, setSampler = scheduler()
+local task, signal, heartbeat, run, clock, testTask, sleep, within, setSampler = scheduler(host)
 local workspace = game:GetService("Workspace")
 local players = game:GetService("Players")
 local headless = { seed = host.seed, messages = {} }
@@ -204,7 +204,60 @@ osLib.time = function(date)
 	end
 	return epoch + math.floor(clock())
 end
+-- UTC timestamps use the same epoch and virtual clock as os.time and tick.
+local DateTime = {}
+function DateTime.fromUnixTimestampMillis(ms)
+	assert(type(ms) == "number" and math.abs(ms) < math.huge, "Expected finite milliseconds")
+	return table.freeze({ UnixTimestampMillis = math.floor(ms), UnixTimestamp = math.floor(ms / 1000) })
+end
+function DateTime.fromUnixTimestamp(seconds)
+	return DateTime.fromUnixTimestampMillis(seconds * 1000)
+end
+function DateTime.now()
+	return DateTime.fromUnixTimestampMillis(epoch * 1000 + math.floor(clock() * 1000))
+end
+function DateTime.fromUniversalTime(year, month, day, hour, minute, second, ms)
+	local parts = { year = year, month = month, day = day, hour = hour or 0, min = minute or 0, sec = second or 0 }
+	local stamp = os.time(parts)
+	local utc = os.date("!*t", stamp)
+	for key, value in parts do
+		assert(utc[key] == value, "Invalid UTC " .. key)
+	end
+	ms = ms or 0
+	assert(ms >= 0 and ms < 1000 and ms % 1 == 0, "Invalid millisecond")
+	return DateTime.fromUnixTimestampMillis(stamp * 1000 + ms)
+end
+function DateTime.fromIsoDate(text)
+	local y, m, d, h, min, s, suffix = text:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)(.*)Z$")
+	if not y or (suffix ~= "" and not suffix:match("^%.%d+$")) then
+		return nil
+	end
+	local ms = tonumber((suffix:sub(2) .. "000"):sub(1, 3))
+	local ok, result = pcall(DateTime.fromUniversalTime, tonumber(y), tonumber(m), tonumber(d), tonumber(h), tonumber(min), tonumber(s), ms)
+	return if ok then result else nil
+end
+table.freeze(DateTime)
+
+-- Profiling markers do not affect virtual time.
+local debugLib = table.clone(debug)
+function debugLib.profilebegin(label)
+	assert(type(label) == "string", "Expected a profile label")
+end
+function debugLib.profileend() end
+-- mlua wraps host errors in userdata. Expose the string callers expect
+-- while preserving explicit Luau errors (including tables) and result arity.
+local function protectedCall(fn, ...)
+	local result = table.pack(pcall(fn, ...))
+	if not result[1] and typeof(result[2]) == "error" then
+		return false, tostring(result[2])
+	end
+	return table.unpack(result, 1, result.n)
+end
 local shared = {
+	pcall = protectedCall,
+	DateTime = DateTime,
+	typeof = host.typeof,
+	debug = debugLib,
 	task = task,
 	wait = task.wait,
 	spawn = task.defer,
@@ -264,6 +317,38 @@ if host.plain then
 	host.plain.warn = shared.warn
 	host.plain.print = shared.print
 end
+-- Resolve only within the calling script's DataModel. The filesystem resolver
+-- belongs to test files, never a place script (including client scripts).
+local function resolveModule(script, path, world)
+	local parts = string.split(path, "/")
+	local prefix = parts[1]
+	local node
+	if prefix == "@game" then
+		node = world
+	elseif prefix == "@self" then
+		node = script
+	elseif prefix == "." or prefix == ".." then
+		node = script.Parent
+	else
+		error("Invalid ModuleScript path: " .. path, 3)
+	end
+	assert(#parts > 1, "Missing module name in " .. path)
+	for i = if prefix == ".." then 1 else 2, #parts do
+		local part = parts[i]
+		if not node or part == "" then
+			error("Cannot resolve ModuleScript " .. path, 3)
+		end
+		if part == ".." then
+			node = node.Parent
+		elseif part ~= "." then
+			node = node:FindFirstChild(part)
+		end
+	end
+	assert(node and node:IsA("ModuleScript"), "Cannot resolve ModuleScript " .. path)
+	return node
+end
+
+local nilResult = {}
 local server = { cache = {}, loading = {}, globals = host.plain or shared }
 local function compile(src, name, script, path, isTest, context)
 	context = context or server
@@ -274,8 +359,11 @@ local function compile(src, name, script, path, isTest, context)
 	end
 	function env.require(target)
 		local key, source, label, module, file
+		if type(target) == "string" and script then
+			target = resolveModule(script, target, context.game or game)
+		end
 		if type(target) == "string" then
-			assert(path, "Use an Instance for require inside a place")
+			assert(path, "String require needs a file or script context")
 			file, source = host.resolve(path, target)
 			key, label = file, file
 		else
@@ -286,7 +374,7 @@ local function compile(src, name, script, path, isTest, context)
 			host.limit("keyboardControls")
 		end
 		if cache[key] ~= nil then
-			return cache[key]
+			return if cache[key] == nilResult then nil else cache[key]
 		end
 		assert(not loading[key], "Circular require: " .. label)
 		loading[key] = true
@@ -297,8 +385,8 @@ local function compile(src, name, script, path, isTest, context)
 		if not result[1] then
 			error(label .. ": " .. tostring(result[2]), 2)
 		end
-		assert(result.n == 2 and result[2] ~= nil, label .. " must return one non-nil value")
-		cache[key] = result[2]
+		assert(result.n == 2, label .. " must return exactly one value")
+		cache[key] = if result[2] == nil then nilResult else result[2]
 		return result[2]
 	end
 	return host.compile(src, name, env)
